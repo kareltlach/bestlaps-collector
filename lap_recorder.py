@@ -469,6 +469,106 @@ class LapRecorder:
             "completed_lap": completed_lap,
         }
 
+    def _detect_input_device_hw(self, sorted_points: list) -> str:
+        """Detect Volante / Controle / Mouse / Teclado using Windows XInput + WinMM hardware APIs,
+        falling back to pedal/steering smoothness heuristics."""
+        has_wheel = False
+        has_gamepad = False
+
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                # 1. XInput check (Xbox / DualSense via Steam/DS4Windows / XInput controllers)
+                for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                    try:
+                        xinput = ctypes.windll.LoadLibrary(dll_name)
+                        buf = ctypes.create_string_buffer(16)
+                        for idx in range(4):
+                            if xinput.XInputGetState(idx, buf) == 0:
+                                has_gamepad = True
+                                break
+                        break
+                    except Exception:
+                        continue
+
+                # 2. WinMM joyGetDevCapsW check for wheel vs gamepad device names
+                class _JOYCAPSW(ctypes.Structure):
+                    _fields_ = [
+                        ("wMid", ctypes.c_ushort),
+                        ("wPid", ctypes.c_ushort),
+                        ("szPname", ctypes.c_wchar * 32),
+                        ("wXmin", ctypes.c_uint),
+                        ("wXmax", ctypes.c_uint),
+                        ("wYmin", ctypes.c_uint),
+                        ("wYmax", ctypes.c_uint),
+                        ("wZmin", ctypes.c_uint),
+                        ("wZmax", ctypes.c_uint),
+                        ("wNumButtons", ctypes.c_uint),
+                        ("wPeriodMin", ctypes.c_uint),
+                        ("wPeriodMax", ctypes.c_uint),
+                        ("wRmin", ctypes.c_uint),
+                        ("wRmax", ctypes.c_uint),
+                        ("wUmin", ctypes.c_uint),
+                        ("wUmax", ctypes.c_uint),
+                        ("wVmin", ctypes.c_uint),
+                        ("wVmax", ctypes.c_uint),
+                        ("wCaps", ctypes.c_uint),
+                        ("wMaxAxes", ctypes.c_uint),
+                        ("wNumAxes", ctypes.c_uint),
+                        ("wMaxButtons", ctypes.c_uint),
+                        ("szRegKey", ctypes.c_wchar * 32),
+                        ("szOEMVxD", ctypes.c_wchar * 260),
+                    ]
+
+                wheel_kw = (
+                    "wheel", "volante", "steering", "g29", "g920", "g923", "g pro", "logitech",
+                    "thrustmaster", "t300", "t248", "t150", "t128", "t500", "ts-pc", "ts-xw",
+                    "fanatec", "csl", "moza", "simagic", "simucube", "asetek", "cammus", "pxn",
+                )
+                pad_kw = (
+                    "xbox", "controller", "gamepad", "dualsense", "dualshock",
+                    "wireless controller", "playstation", "8bitdo", "xinput",
+                )
+                winmm = ctypes.windll.winmm
+                num_devs = min(16, int(winmm.joyGetNumDevs()))
+                caps = _JOYCAPSW()
+                for j_id in range(num_devs):
+                    if winmm.joyGetDevCapsW(j_id, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                        name = (caps.szPname or "").lower()
+                        if any(k in name for k in wheel_kw):
+                            has_wheel = True
+                        elif any(k in name for k in pad_kw):
+                            has_gamepad = True
+            except Exception:
+                pass
+
+        # Hardware-first decision
+        if has_wheel and not has_gamepad:
+            return "Volante"
+        if has_gamepad and not has_wheel:
+            return "Controle"
+
+        # Telemetry smoothness fallback (used when both wheel+gamepad are plugged in, or neither is)
+        binary_ratio = 0.0
+        distinct_steers = 0
+        if len(sorted_points) >= 30:
+            active_pedals = [pt["gas"] for pt in sorted_points if pt["gas"] > 1.0] + [
+                pt["brake"] for pt in sorted_points if pt["brake"] > 1.0
+            ]
+            binary_pedals = sum(1 for v in active_pedals if v < 4.0 or v > 96.0)
+            binary_ratio = (binary_pedals / len(active_pedals)) if active_pedals else 0.0
+            steers = [pt["steer"] for pt in sorted_points]
+            distinct_steers = len({round(s, 1) for s in steers if abs(s) > 0.5})
+
+        if has_wheel and has_gamepad:
+            return "Controle" if (distinct_steers < 120 or binary_ratio > 0.78) else "Volante"
+
+        # Neither wheel nor gamepad connected -> Mouse steering vs Keyboard
+        if binary_ratio > 0.85 and distinct_steers >= 40:
+            return "Mouse"
+        return "Teclado"
+
     def _build_and_save_lap(self, snap: ACCSnapshot) -> Dict[str, Any]:
         g = snap.graphics
         s = snap.static
@@ -532,22 +632,8 @@ class LapRecorder:
                         cum += seg
                     sorted_points[idx_p]["dist"] = round(cum, 3)
 
-        # Detect input device (Volante / Controle / Teclado) from pedal & steering smoothness
-        input_device = "Volante"
-        if len(sorted_points) >= 30:
-            active_pedals = [pt["gas"] for pt in sorted_points if pt["gas"] > 1.0] + [
-                pt["brake"] for pt in sorted_points if pt["brake"] > 1.0
-            ]
-            binary_pedals = sum(1 for v in active_pedals if v < 4.0 or v > 96.0)
-            binary_ratio = (binary_pedals / len(active_pedals)) if active_pedals else 0.0
-            steers = [pt["steer"] for pt in sorted_points]
-            distinct_steers = len({round(s, 1) for s in steers if abs(s) > 0.5})
-            if binary_ratio > 0.92 and distinct_steers < 40:
-                input_device = "Teclado"
-            elif distinct_steers < 65 or (binary_ratio > 0.80 and distinct_steers < 90):
-                input_device = "Controle"
-            else:
-                input_device = "Volante"
+        # Detect input device (Volante / Controle / Mouse / Teclado) using real Windows hardware APIs + telemetry fallback
+        input_device = self._detect_input_device_hw(sorted_points)
 
         lap_data = {
             "id": str(uuid.uuid4()),
