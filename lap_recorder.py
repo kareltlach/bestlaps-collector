@@ -378,8 +378,9 @@ class LapRecorder:
                         )
                     else:
                         covered_track = False
-                valid_time = (10000 < g.iLastTime < 3_600_000) or (10000 < last_pt_time < 3_600_000)
-                if self._lap_started_cleanly and len(self._points) >= 120 and covered_track and valid_time:
+                valid_time = (5000 < g.iLastTime < 3_600_000) or (5000 < last_pt_time < 3_600_000)
+                # Save lap if it started cleanly OR if it covered a full valid lap (e.g. GT7 Time Trial / ACC Hotlap Lap 1)
+                if (self._lap_started_cleanly or covered_track) and len(self._points) >= 60 and covered_track and valid_time:
                     completed_lap = self._build_and_save_lap(snap)
                     self._last_saved_lap_num = current_laps
 
