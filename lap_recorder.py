@@ -335,7 +335,9 @@ class LapRecorder:
             # Detect lap crossing — primary: completedLaps counter increment (only near S/F on native-normPos sims)
             # Fallback: normPos wrap (only if completedLaps not updating, e.g. some ACC versions or iRacing out-lap)
             lap_crossed = False
-            near_sf = (norm_pos < 0.12 or norm_pos > 0.88) or active_game in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6")
+            near_sf = (norm_pos < 0.18 or norm_pos > 0.82) or active_game in (
+                "GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6", "F1", "F1 23", "F1 24", "F1 25", "F1 26"
+            )
             if self._lap_cross_cooldown == 0:
                 if self._last_completed_laps is not None and current_laps > self._last_completed_laps and near_sf:
                     lap_crossed = True
