@@ -153,7 +153,16 @@ class ACCSharedMemoryReader:
             pkt = int(physics.packetId) + int(graphics.packetId)
             if pkt == self._last_packet_id:
                 self._stale_ticks += 1
-                if self._stale_ticks > 250:
+                if self._stale_ticks > 60:
+                    # Check if another simulator became active -> switch immediately!
+                    for alt in (self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1):
+                        alt_snap = alt.read()
+                        if alt_snap is not None:
+                            self._stale_ticks = 0
+                            self._last_packet_id = -1
+                            self.close()
+                            return alt_snap
+                if self._stale_ticks > 400:
                     # Game closed or frozen: release handles so other sims can be detected
                     self._stale_ticks = 0
                     self._last_packet_id = -1
