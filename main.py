@@ -1,0 +1,1892 @@
+"""
+Main entry point for the ACC Telemetry Collector & WebSocket Server.
+Reads ACC Shared Memory at 60Hz, broadcasts live telemetry & completed laps over ws://localhost:8765.
+"""
+
+import asyncio
+import json
+import os
+import signal
+import sys
+from typing import Any, Set
+
+import websockets
+
+from acc_reader import ACCSharedMemoryReader
+from lap_recorder import LapRecorder
+
+if sys.platform == "win32":
+    try:
+        import ctypes
+        # Overlay WebView2 subprocess uses Per-Monitor DPI Aware (2);
+        # Tkinter Collector GUI uses System DPI Aware (1) so Windows scales it cleanly across monitors without clipping!
+        dpi_mode = 2 if "--overlay" in sys.argv else 1
+        ctypes.windll.shcore.SetProcessDpiAwareness(dpi_mode)
+    except Exception:
+        pass
+
+CLIENTS: Set[Any] = set()
+WS_HOST = "0.0.0.0"
+WS_PORT = 8765
+COLLECTOR_VERSION = "2.7.4"
+VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
+POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
+RECORDING_ENABLED = False
+AUTH_AUTHENTICATED = False
+AUTH_USER_NAME = ""
+UPDATE_REQUIRED = False
+ACC_CONNECTED = False
+ACC_IN_TRACK = False
+ACTIVE_GAME = ""
+OVERLAY_PROCS: list = []
+
+
+def load_saved_laps(recorder: LapRecorder) -> list:
+    laps = []
+    for path in sorted(recorder.laps_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "points" in data:
+                    laps.append(data)
+        except Exception:
+            pass
+    return laps
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    if not origin:
+        # Local native overlay / non-browser local client
+        return True
+    o = origin.strip().lower().rstrip("/")
+    if o == "https://bestlaps.vercel.app":
+        return True
+    if o.startswith("http://localhost:") or o == "http://localhost":
+        return True
+    if o.startswith("http://127.0.0.1:") or o == "http://127.0.0.1":
+        return True
+    return False
+
+
+async def ws_handler(websocket: Any) -> None:
+    global RECORDING_ENABLED, AUTH_AUTHENTICATED, AUTH_USER_NAME
+    # Strict Origin allowlist (blocks CSWSH / external website hijacking)
+    origin = ""
+    try:
+        if hasattr(websocket, "request") and getattr(websocket, "request", None) is not None:
+            origin = str(websocket.request.headers.get("Origin", "") or "")
+        elif hasattr(websocket, "request_headers"):
+            origin = str(websocket.request_headers.get("Origin", "") or "")
+    except Exception:
+        origin = ""
+    if not _is_allowed_origin(origin):
+        print(f"[SECURITY] Blocked unauthorized WebSocket origin: {origin}")
+        await websocket.close(code=1008, reason="Unauthorized origin")
+        return
+
+    CLIENTS.add(websocket)
+    print(f"[WS] Client connected ({len(CLIENTS)} total)")
+    try:
+        # Send immediate status & saved lap history
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "status",
+                    "connected": ACC_CONNECTED,
+                    "inTrack": ACC_IN_TRACK,
+                    "recording": RECORDING_ENABLED,
+                }
+            )
+        )
+        history = load_saved_laps(LapRecorder())
+        if history:
+            await websocket.send(json.dumps({"type": "history", "laps": history}))
+
+        async for raw_msg in websocket:
+            try:
+                cmd = json.loads(raw_msg)
+                if cmd.get("type") == "auth_state":
+                    global AUTH_AUTHENTICATED, AUTH_USER_NAME
+                    is_auth = bool(cmd.get("authenticated", False))
+                    AUTH_AUTHENTICATED = is_auth
+                    AUTH_USER_NAME = str(cmd.get("userName") or "")
+                    RECORDING_ENABLED = bool(is_auth and not UPDATE_REQUIRED)
+                    print(f"[AUTH] authenticated={AUTH_AUTHENTICATED} user={AUTH_USER_NAME}")
+                    await broadcast(
+                        {
+                            "type": "status",
+                            "connected": ACC_CONNECTED,
+                            "inTrack": ACC_IN_TRACK,
+                            "recording": RECORDING_ENABLED,
+                        }
+                    )
+                elif cmd.get("type") == "set_recording":
+                    RECORDING_ENABLED = False if (UPDATE_REQUIRED or not AUTH_AUTHENTICATED) else bool(cmd.get("enabled", True))
+                    print(f"[RECORDER] Recording {'ENABLED' if RECORDING_ENABLED else 'PAUSED'}")
+                    await broadcast(
+                        {
+                            "type": "status",
+                            "connected": ACC_CONNECTED,
+                            "inTrack": ACC_IN_TRACK,
+                            "recording": RECORDING_ENABLED,
+                        }
+                    )
+                elif cmd.get("type") in ("delete_lap", "delete_laps"):
+                    ids_to_delete = set()
+                    if cmd.get("id"):
+                        ids_to_delete.add(str(cmd["id"]))
+                    if isinstance(cmd.get("ids"), list):
+                        ids_to_delete.update(str(x) for x in cmd["ids"])
+                    if ids_to_delete:
+                        recorder = LapRecorder()
+                        for path in recorder.laps_dir.glob("*.json"):
+                            try:
+                                with open(path, "r", encoding="utf-8") as f:
+                                    data = json.load(f)
+                                if isinstance(data, dict) and data.get("id") in ids_to_delete:
+                                    path.unlink(missing_ok=True)
+                                    print(f"[RECORDER] Deleted lap file: {path.name}")
+                            except Exception:
+                                pass
+                        await broadcast({"type": "laps_deleted", "ids": list(ids_to_delete)})
+                elif cmd.get("type") == "open_overlay":
+                    overlay_url = str(cmd.get("url") or "").strip()
+                    low_url = overlay_url.lower()
+                    if low_url.startswith(("https://bestlaps.vercel.app/", "http://localhost:", "http://127.0.0.1:")):
+                        import subprocess
+                        ox = int(cmd.get("x", 80))
+                        oy = int(cmd.get("y", 80))
+                        ow = int(cmd.get("width", 520))
+                        oh = int(cmd.get("height", 225))
+                        title = str(cmd.get("title") or "BESTLAPS Overlay")
+                        flags = 0x08000000 if os.name == "nt" else 0
+                        if getattr(sys, "frozen", False):
+                            launch_cmd = [
+                                sys.executable,
+                                "--overlay",
+                                "--url", overlay_url,
+                                "--title", title,
+                                "--x", str(ox),
+                                "--y", str(oy),
+                                "--w", str(ow),
+                                "--h", str(oh),
+                            ]
+                        else:
+                            script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overlay_window.py")
+                            launch_cmd = [
+                                sys.executable,
+                                script_path,
+                                "--url", overlay_url,
+                                "--title", title,
+                                "--x", str(ox),
+                                "--y", str(oy),
+                                "--w", str(ow),
+                                "--h", str(oh),
+                            ]
+                        proc = subprocess.Popen(launch_cmd, creationflags=flags)
+                        OVERLAY_PROCS.append(proc)
+                        print(f"[OVERLAY] Launched native frameless overlay at ({ox}, {oy}) {ow}x{oh}")
+                        await websocket.send(json.dumps({"type": "overlay_opened", "ok": True}))
+                elif cmd.get("type") == "close_overlays":
+                    closed_count = 0
+                    for p in list(OVERLAY_PROCS):
+                        try:
+                            if p.poll() is None:
+                                p.terminate()
+                                closed_count += 1
+                        except Exception:
+                            pass
+                    OVERLAY_PROCS.clear()
+                    print(f"[OVERLAY] Closed {closed_count} overlay window(s)")
+                    await websocket.send(json.dumps({"type": "overlays_closed", "count": closed_count}))
+                elif cmd.get("type") == "overlay_config":
+                    await broadcast(
+                        {
+                            "type": "overlay_config",
+                            "userId": cmd.get("userId"),
+                            "configs": cmd.get("configs"),
+                        }
+                    )
+                elif cmd.get("type") == "get_monitors":
+                    monitors = []
+                    if sys.platform == "win32":
+                        try:
+                            import ctypes
+
+                            class _MON_RECT(ctypes.Structure):
+                                _fields_ = [
+                                    ("left", ctypes.c_long),
+                                    ("top", ctypes.c_long),
+                                    ("right", ctypes.c_long),
+                                    ("bottom", ctypes.c_long),
+                                ]
+
+                            class _MONITORINFO(ctypes.Structure):
+                                _fields_ = [
+                                    ("cbSize", ctypes.c_ulong),
+                                    ("rcMonitor", _MON_RECT),
+                                    ("rcWork", _MON_RECT),
+                                    ("dwFlags", ctypes.c_ulong),
+                                ]
+
+                            MONITORENUMPROC = ctypes.WINFUNCTYPE(
+                                ctypes.c_int,
+                                ctypes.c_void_p,
+                                ctypes.c_void_p,
+                                ctypes.POINTER(_MON_RECT),
+                                ctypes.c_double,
+                            )
+
+                            def _cb(hMonitor, hdcMonitor, lprcMonitor, dwData):
+                                info = _MONITORINFO()
+                                info.cbSize = ctypes.sizeof(_MONITORINFO)
+                                ctypes.windll.user32.GetMonitorInfoW(hMonitor, ctypes.byref(info))
+                                r = info.rcMonitor
+                                monitors.append(
+                                    {
+                                        "index": len(monitors),
+                                        "primary": bool(info.dwFlags & 1),
+                                        "left": int(r.left),
+                                        "top": int(r.top),
+                                        "width": int(r.right - r.left),
+                                        "height": int(r.bottom - r.top),
+                                    }
+                                )
+                                return 1
+
+                            ctypes.windll.user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+                        except Exception:
+                            pass
+                    if not monitors:
+                        monitors = [{"index": 0, "primary": True, "left": 0, "top": 0, "width": 1920, "height": 1080}]
+                    await websocket.send(json.dumps({"type": "monitors", "monitors": monitors}))
+                elif cmd.get("type") == "overlay_position":
+                    await broadcast(
+                        {
+                            "type": "overlay_position",
+                            "userId": cmd.get("userId"),
+                            "x": cmd.get("x"),
+                            "y": cmd.get("y"),
+                            "width": cmd.get("width"),
+                            "height": cmd.get("height"),
+                        }
+                    )
+            except Exception:
+                pass
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        CLIENTS.discard(websocket)
+        print(f"[WS] Client disconnected ({len(CLIENTS)} total)")
+        if not CLIENTS:
+            AUTH_AUTHENTICATED = False
+            AUTH_USER_NAME = ""
+            RECORDING_ENABLED = False
+
+
+async def broadcast(message: dict) -> None:
+    if not CLIENTS:
+        return
+    payload = json.dumps(message)
+    await asyncio.gather(*(client.send(payload) for client in list(CLIENTS)), return_exceptions=True)
+
+
+async def telemetry_loop() -> None:
+    global ACC_CONNECTED, ACC_IN_TRACK, ACTIVE_GAME
+    reader = ACCSharedMemoryReader()
+    recorder = LapRecorder()
+    was_connected = False
+    tick_interval = 1.0 / POLL_HZ
+    status_counter = 0
+
+    print(f"[ACC COLLECTOR] Listening for Assetto Corsa Competizione Shared Memory...")
+    print(f"[ACC COLLECTOR] WebSocket server running on ws://localhost:{WS_PORT}")
+
+    last_recording_sent = RECORDING_ENABLED
+    while True:
+        loop_start = asyncio.get_event_loop().time()
+        if RECORDING_ENABLED != last_recording_sent:
+            last_recording_sent = RECORDING_ENABLED
+            await broadcast(
+                {"type": "status", "connected": ACC_CONNECTED, "inTrack": ACC_IN_TRACK, "recording": RECORDING_ENABLED}
+            )
+        try:
+            snap = reader.read()
+        except Exception as exc:
+            print(f"[COLLECTOR] Erro ao ler telemetria: {exc}")
+            snap = None
+
+        if snap is None:
+            ACC_CONNECTED = False
+            ACC_IN_TRACK = False
+            ACTIVE_GAME = ""
+            if was_connected:
+                print("[ACC] Disconnected from ACC Shared Memory. Waiting for game...")
+                was_connected = False
+                await broadcast(
+                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED}
+                )
+            elif status_counter % 120 == 0:
+                await broadcast(
+                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED}
+                )
+            status_counter += 1
+            await asyncio.sleep(2.0)
+            continue
+
+        ACC_CONNECTED = True
+        if not was_connected:
+            print("[ACC] Connected to ACC Shared Memory!")
+            was_connected = True
+
+        result = recorder.process_snapshot(snap)
+        live = result["live"]
+        ACC_IN_TRACK = live["status"] == 2 and not live["isInPit"]
+        ACTIVE_GAME = str(live.get("game") or "")
+
+        # Broadcast live telemetry at ~20Hz (every 5 ticks at 100Hz) to keep browser UI buttery smooth & zero GPU impact
+        if status_counter % 5 == 0:
+            await broadcast(
+                {
+                    "type": "live",
+                    "connected": True,
+                    "inTrack": ACC_IN_TRACK,
+                    "recording": RECORDING_ENABLED,
+                    "data": live,
+                }
+            )
+
+        if result["completed_lap"] is not None and RECORDING_ENABLED:
+            await broadcast({"type": "lap", "lap": result["completed_lap"]})
+
+        if status_counter % 300 == 0 and live["status"] == 2:
+            t_sec = live["currentTimeMs"] / 1000.0
+            print(
+                f"[LIVE] {live['track']} | {live['car']} | Lap {live['lap']} | "
+                f"{t_sec:.2f}s | {live['point']['speed']:.0f} km/h"
+            )
+
+        status_counter += 1
+        elapsed = asyncio.get_event_loop().time() - loop_start
+        await asyncio.sleep(max(0.0, tick_interval - elapsed))
+
+
+MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+async def main() -> None:
+    global MAIN_LOOP
+    MAIN_LOOP = asyncio.get_running_loop()
+    try:
+        async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+            await telemetry_loop()
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (10048, 98):
+            print(f"[BESTLAPS] Porta {WS_PORT} já está em uso por outra instância do coletor.")
+            return
+        raise
+
+
+def resource_path(relative_path: str) -> str:
+    """Resolve asset paths for both normal Python execution and PyInstaller --onefile."""
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_dir, relative_path)
+
+
+def run_gui() -> None:
+    import threading
+    import tkinter as tk
+    import webbrowser
+    from PIL import Image, ImageTk
+
+    global RECORDING_ENABLED
+
+    t = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
+    t.start()
+
+    BG = "#0B0B0E"
+    CARD = "#141418"
+    BORDER = "#27272A"
+    TEXT = "#F8FAFC"
+    MUTED = "#94A3B8"
+    RED = "#EF4444"
+    GREEN = "#22C55E"
+    AMBER = "#F59E0B"
+    CYAN = "#00E5FF"
+    PURPLE = "#A855F7"
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("bestlaps.collector.app")
+            inter_path = resource_path("assets/Inter.ttf")
+            if os.path.exists(inter_path):
+                # FR_PRIVATE (0x10): loads Google Fonts Inter privately for this process
+                ctypes.windll.gdi32.AddFontResourceExW(inter_path, 0x10, 0)
+        except Exception:
+            pass
+
+    root = tk.Tk()
+    root.title("BESTLAPS Collector")
+    _taskbar_icon_ref = None
+    try:
+        ico_path = resource_path("assets/favicon.ico")
+        if os.path.exists(ico_path):
+            root.iconbitmap(default=ico_path)
+            _taskbar_icon_ref = ImageTk.PhotoImage(Image.open(ico_path))
+            root.iconphoto(True, _taskbar_icon_ref)
+    except Exception:
+        pass
+    dpi_scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+    win_w = int(round(920 * dpi_scale))
+    win_h = int(round(560 * dpi_scale))
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    win_w = min(win_w, screen_w - 40)
+    win_h = min(win_h, screen_h - 60)
+    pos_x = max(0, (screen_w - win_w) // 2)
+    pos_y = max(0, (screen_h - win_h) // 2)
+    root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+    root.resizable(False, False)
+    root.configure(bg=BG)
+
+    try:
+        import tkinter.font as tkfont
+        _avail_fonts = set(tkfont.families())
+        UI_FONT = "Inter" if "Inter" in _avail_fonts else "Segoe UI"
+    except Exception:
+        UI_FONT = "Segoe UI"
+
+    # ── Top Motorsport Accent Strip ──────────────────────────────────────────
+    tk.Frame(root, bg=RED, height=3).pack(fill="x")
+
+    # ── Top Brand Header ─────────────────────────────────────────────────────
+    header = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    header.pack(fill="x")
+
+    header_inner = tk.Frame(header, bg=CARD)
+    header_inner.pack(fill="x", padx=16, pady=12)
+
+    brand_row = tk.Frame(header_inner, bg=CARD)
+    brand_row.pack(side="left")
+
+    logo_png_path = resource_path("assets/logo-bestlaps-navbar.png")
+    logo_loaded = False
+    if os.path.exists(logo_png_path):
+        try:
+            logo_img = Image.open(logo_png_path).convert("RGBA")
+            target_h = 26
+            target_w = max(1, int(round(logo_img.width * target_h / max(1, logo_img.height))))
+            logo_img = logo_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            tk_logo = ImageTk.PhotoImage(logo_img)
+            root._logo_ref = tk_logo  # type: ignore[attr-defined]
+            tk.Label(brand_row, image=tk_logo, bg=CARD, bd=0).pack(side="left", padx=(0, 6))
+            logo_loaded = True
+        except Exception:
+            pass
+
+    if not logo_loaded:
+        logo_path = resource_path("assets/favicon.ico")
+        if os.path.exists(logo_path):
+            try:
+                logo_img = Image.open(logo_path).convert("RGBA").resize((22, 22), Image.Resampling.LANCZOS)
+                tk_logo = ImageTk.PhotoImage(logo_img)
+                root._logo_ref = tk_logo  # type: ignore[attr-defined]
+                tk.Label(brand_row, image=tk_logo, bg=CARD, bd=0).pack(side="left", padx=(0, 7))
+            except Exception:
+                pass
+        tk.Label(brand_row, text="BESTLAPS", font=(UI_FONT, 13, "bold"), fg=TEXT, bg=CARD, bd=0, padx=0).pack(side="left")
+
+    tk.Label(
+        brand_row,
+        text=f"v{COLLECTOR_VERSION}",
+        font=("Consolas", 8, "bold"),
+        fg="#EF4444",
+        bg="#261215",
+        padx=6,
+        pady=2,
+    ).pack(side="left", padx=(4, 0))
+
+    # Detect local LAN IP so PS5 / Xbox players know where to point UDP telemetry (F1: 20777, Forza: 5300, GT7: Auto)
+    lan_ip = "127.0.0.1"
+    try:
+        import socket as _sock
+        _s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+        _s.connect(("8.8.8.8", 80))
+        lan_ip = _s.getsockname()[0]
+        _s.close()
+    except Exception:
+        pass
+
+    # ── Collector Bilingual i18n (PT-BR / EN) ───────────────────────────────
+    LANG_FILE = os.path.join(os.path.expanduser("~"), ".bestlaps_collector_lang")
+
+    def _detect_initial_collector_lang() -> str:
+        try:
+            if os.path.exists(LANG_FILE):
+                with open(LANG_FILE, "r", encoding="utf-8") as lf:
+                    saved = lf.read().strip().lower()
+                    if saved in ("pt", "en"):
+                        return saved
+        except Exception:
+            pass
+        try:
+            import locale as _loc
+            sys_loc = (_loc.getdefaultlocale()[0] or "").lower()
+            if sys_loc.startswith("pt"):
+                return "pt"
+            if sys_loc:
+                return "en"
+        except Exception:
+            pass
+        return "pt"
+
+    current_lang = [_detect_initial_collector_lang()]
+
+    COLLECTOR_EN_MAP: dict[str, str] = {
+        "🔒 Privacidade & LGPD": "🔒 Privacy & GDPR",
+        "🔄 Verificar Atualização": "🔄 Check for Updates",
+        "Sair": "Exit",
+        "⬇ Atualizar Agora": "⬇ Update Now",
+        "⬇ Baixar no Navegador": "⬇ Download in Browser",
+        "Reiniciando...": "Restarting...",
+        "SIMULADORES SUPORTADOS (12)": "SUPPORTED SIMULATORS (12)",
+        "SIMULADORES SUPORTADOS": "SUPPORTED SIMULATORS",
+        "STATUS DA TELEMETRIA": "TELEMETRY STATUS",
+        "Aguardando simulador...": "Waiting for simulator...",
+        "Aguardando...": "Waiting...",
+        "Conectado": "Connected",
+        "Na pista": "On track",
+        "Nos boxes / Menu": "In pits / Menu",
+        "Gravando voltas": "Recording laps",
+        "Gravação pausada": "Recording paused",
+        "Abrir BESTLAPS": "Open BESTLAPS",
+        "🌐 Abrir BESTLAPS": "🌐 Open BESTLAPS",
+        "Pausar Gravação": "Pause Recording",
+        "Retomar Gravação": "Resume Recording",
+        "Verificando...": "Checking...",
+        "● COLETOR ATIVO": "● COLLECTOR ACTIVE",
+        "● COLETOR PAUSADO": "● COLLECTOR PAUSED",
+        "Desativar Coletor": "Pause Collector",
+        "Ativar Coletor": "Resume Collector",
+        "● Abrir BESTLAPS ↗": "● Open BESTLAPS ↗",
+        "PARA QUE SERVE & SEGURANÇA": "PURPOSE & SECURITY",
+        "Lê exclusivamente a memória compartilhada de telemetria dos simuladores (velocidade, pedais, pneus, traçado e tempos) e envia localmente ao seu navegador via ws://localhost:8765. Não acessa arquivos pessoais nem senhas.": "Reads exclusively simulator telemetry shared memory (speed, pedals, tyres, racing line and lap times) and streams locally to your browser via ws://localhost:8765. Never accesses personal files or passwords.",
+        "Fechar": "Close",
+    }
+
+    def _translate_collector_text(pt_text: str, lang: str) -> str:
+        if lang != "en" or not pt_text:
+            return pt_text
+        if pt_text in COLLECTOR_EN_MAP:
+            return COLLECTOR_EN_MAP[pt_text]
+        out = pt_text
+        replacements = [
+            ("IP Console:", "Console IP:"),
+            ("Verificando...", "Checking..."),
+            ("✓ Atualizado", "✓ Up to date"),
+            ("⚠ Nova versão", "⚠ New version"),
+            ("⬇ Atualizar p/", "⬇ Update to"),
+            ("Sem conexão", "Offline"),
+            ("Baixando...", "Downloading..."),
+            ("Aguardando simulador", "Waiting for simulator"),
+            ("Aguardando sim", "Waiting for sim"),
+            ("aba(s)", "tab(s)"),
+            ("Conectado ao", "Connected to"),
+            ("Gravando", "Recording"),
+            ("Pausado", "Paused"),
+            ("Voltas salvas:", "Saved laps:"),
+            ("Clientes Web:", "Web Clients:"),
+        ]
+        for pt_k, en_v in replacements:
+            if pt_k in out:
+                out = out.replace(pt_k, en_v)
+        return out
+
+    lang_pt_btn_ref: list[Any] = [None]
+    lang_en_btn_ref: list[Any] = [None]
+
+    def _apply_widget_tree_lang(widget: Any, lang: str) -> None:
+        try:
+            if isinstance(widget, (tk.Label, tk.Button)):
+                txt = str(widget.cget("text") or "")
+                tvar_name = str(widget.cget("textvariable") or "")
+                if not tvar_name and txt and txt not in ("PT", "EN", "BESTLAPS"):
+                    if not hasattr(widget, "_pt_orig_text"):
+                        widget._pt_orig_text = txt  # type: ignore[attr-defined]
+                    orig = str(getattr(widget, "_pt_orig_text", txt))
+                    new_txt = _translate_collector_text(orig, lang)
+                    if new_txt != txt:
+                        widget.configure(text=new_txt)
+        except Exception:
+            pass
+        for child in widget.winfo_children():
+            _apply_widget_tree_lang(child, lang)
+
+    def _set_collector_lang(lang: str) -> None:
+        current_lang[0] = "en" if lang == "en" else "pt"
+        try:
+            with open(LANG_FILE, "w", encoding="utf-8") as lf:
+                lf.write(current_lang[0])
+        except Exception:
+            pass
+        _apply_widget_tree_lang(root, current_lang[0])
+        # Update StringVars
+        cur_vs = version_status_var.get()
+        if not hasattr(root, "_pt_vs_orig"):
+            root._pt_vs_orig = cur_vs  # type: ignore[attr-defined]
+        if current_lang[0] == "en":
+            version_status_var.set(_translate_collector_text(cur_vs, "en"))
+        else:
+            version_status_var.set(str(getattr(root, "_pt_vs_orig", cur_vs)))
+        # Highlight active lang pill
+        if lang_pt_btn_ref[0] and lang_en_btn_ref[0]:
+            lang_pt_btn_ref[0].configure(
+                bg="#EF4444" if current_lang[0] == "pt" else "#18181B",
+                fg="#FFFFFF" if current_lang[0] == "pt" else "#94A3B8",
+            )
+            lang_en_btn_ref[0].configure(
+                bg="#EF4444" if current_lang[0] == "en" else "#18181B",
+                fg="#FFFFFF" if current_lang[0] == "en" else "#94A3B8",
+            )
+
+    lang_pill = tk.Frame(header_inner, bg="#0D0D10", highlightbackground=BORDER, highlightthickness=1)
+    lang_pill.pack(side="right", padx=(6, 0))
+    lang_pt_btn = tk.Button(
+        lang_pill,
+        text="PT",
+        command=lambda: _set_collector_lang("pt"),
+        font=(UI_FONT, 7, "bold"),
+        fg="#FFFFFF" if current_lang[0] == "pt" else "#94A3B8",
+        bg="#EF4444" if current_lang[0] == "pt" else "#18181B",
+        relief="flat",
+        padx=6,
+        pady=3,
+        cursor="hand2",
+    )
+    lang_pt_btn.pack(side="left", padx=(2, 1), pady=2)
+    lang_en_btn = tk.Button(
+        lang_pill,
+        text="EN",
+        command=lambda: _set_collector_lang("en"),
+        font=(UI_FONT, 7, "bold"),
+        fg="#FFFFFF" if current_lang[0] == "en" else "#94A3B8",
+        bg="#EF4444" if current_lang[0] == "en" else "#18181B",
+        relief="flat",
+        padx=6,
+        pady=3,
+        cursor="hand2",
+    )
+    lang_en_btn.pack(side="left", padx=(1, 2), pady=2)
+    lang_pt_btn_ref[0] = lang_pt_btn
+    lang_en_btn_ref[0] = lang_en_btn
+
+    net_pill = tk.Frame(header_inner, bg="#0D0D10", highlightbackground=BORDER, highlightthickness=1)
+    net_pill.pack(side="right")
+    tk.Label(
+        net_pill,
+        text=f"IP Console: {lan_ip} • ws:8765",
+        font=("Consolas", 8, "bold"),
+        fg="#00E5FF",
+        bg="#0D0D10",
+        padx=9,
+        pady=4,
+    ).pack()
+
+    # ── Modern Rounded Glass Button Helper (pure Canvas, zero extra deps) ────
+    def _draw_rounded_rect(
+        cv: tk.Canvas,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        r: float,
+        **kwargs,
+    ) -> int:
+        pts = [
+            x1 + r, y1,
+            x2 - r, y1,
+            x2, y1,
+            x2, y1 + r,
+            x2, y2 - r,
+            x2, y2,
+            x2 - r, y2,
+            x1 + r, y2,
+            x1, y2,
+            x1, y2 - r,
+            x1, y1 + r,
+            x1, y1,
+        ]
+        return cv.create_polygon(pts, smooth=True, **kwargs)
+
+    def create_rounded_glass_button(
+        parent: tk.Widget,
+        text_var: tk.StringVar,
+        command,
+        bg_hex: str = "#EF4444",
+        hover_hex: str = "#F87171",
+        border_hex: str = "#FCA5A5",
+        fg_hex: str = "#FFFFFF",
+        parent_bg: str = "#13151C",
+        height: int = 44,
+        radius: int = 20,
+        font_spec=(UI_FONT, 10, "bold"),
+    ) -> tk.Canvas:
+        cv = tk.Canvas(
+            parent,
+            height=height,
+            bg=parent_bg,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            takefocus=1,
+        )
+        state = {"hover": False, "pressed": False}
+
+        def _render(_evt=None) -> None:
+            cv.delete("all")
+            w = max(cv.winfo_width(), 220)
+            h = height
+            fill_c = hover_hex if state["hover"] else bg_hex
+            if state["pressed"]:
+                fill_c = "#DC2626" if bg_hex == "#EF4444" else bg_hex
+            bdr_c = "#FFFFFF" if state["hover"] else border_hex
+            pad = 2
+            _draw_rounded_rect(cv, pad, pad, w - pad, h - pad, radius, fill=fill_c, outline=bdr_c, width=1.5)
+            cv.create_text(
+                w / 2,
+                h / 2 + (1 if state["pressed"] else 0),
+                text=text_var.get(),
+                fill=fg_hex,
+                font=(UI_FONT, 10, "bold"),
+            )
+
+        cv.bind("<Configure>", _render)
+        cv.bind("<Enter>", lambda _e: (state.__setitem__("hover", True), _render()))
+        cv.bind("<Leave>", lambda _e: (state.__setitem__("hover", False), state.__setitem__("pressed", False), _render()))
+        cv.bind("<ButtonPress-1>", lambda _e: (state.__setitem__("pressed", True), _render()))
+        cv.bind("<ButtonRelease-1>", lambda _e: (state.__setitem__("pressed", False), _render(), command()))
+        cv.bind("<Return>", lambda _e: command())
+        cv.bind("<space>", lambda _e: command())
+        text_var.trace_add("write", lambda *_a: _render())
+        return cv
+
+    # ── Login Gate Splash Screen (BESTLAPS Carbon Palette · 50/50 Horizontal) ─
+    login_splash = tk.Frame(root, bg=BG)
+    splash_card = tk.Frame(
+        login_splash,
+        bg=CARD,
+        highlightbackground=BORDER,
+        highlightthickness=1,
+        padx=24,
+        pady=22,
+    )
+    splash_card.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.94, relheight=0.88)
+
+    # Animated neon red/cyan shimmer bar across the top of the splash card
+    shimmer_cv = tk.Canvas(splash_card, height=3, bg=CARD, highlightthickness=0, bd=0)
+    shimmer_cv.pack(fill="x", pady=(0, 18))
+
+    splash_cols = tk.Frame(splash_card, bg=CARD)
+    splash_cols.pack(fill="both", expand=True)
+    splash_cols.columnconfigure(0, weight=1, uniform="splash_col")
+    splash_cols.columnconfigure(1, weight=1, uniform="splash_col")
+    splash_cols.rowconfigure(0, weight=1)
+
+    # Left column: Big BESTLAPS Logo + Feature Highlights (Landing Page palette)
+    splash_left = tk.Frame(
+        splash_cols,
+        bg="#0E0E11",
+        highlightbackground=BORDER,
+        highlightthickness=1,
+        padx=22,
+        pady=20,
+    )
+    splash_left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+
+    splash_logo_ref = [None]
+    try:
+        _sl_path = resource_path("assets/logo-bestlaps-navbar.png")
+        if os.path.exists(_sl_path):
+            _sl_img = Image.open(_sl_path).convert("RGBA")
+            _target_w = 230
+            _ratio = _target_w / max(1, _sl_img.width)
+            _sl_img = _sl_img.resize((_target_w, max(1, int(_sl_img.height * _ratio))), Image.Resampling.LANCZOS)
+            splash_logo_ref[0] = ImageTk.PhotoImage(_sl_img)
+            tk.Label(splash_left, image=splash_logo_ref[0], bg="#0E0E11").pack(pady=(12, 8))
+    except Exception:
+        tk.Label(splash_left, text="BESTLAPS", font=(UI_FONT, 22, "bold"), fg=RED, bg="#0E0E11").pack(pady=(12, 8))
+
+    splash_hero_var = tk.StringVar(value="TELEMETRIA DE NÍVEL PROFISSIONAL")
+    tk.Label(
+        splash_left,
+        textvariable=splash_hero_var,
+        font=(UI_FONT, 8, "bold"),
+        fg=CYAN,
+        bg="#0E0E11",
+    ).pack(pady=(0, 18))
+
+    feat1_var = tk.StringVar(value="⚡  100–360 Hz · Zero impacto na GPU")
+    feat2_var = tk.StringVar(value="🎮  10 Simuladores (PC, PS5 & Xbox)")
+    feat3_var = tk.StringVar(value="🛡️  100% Local · Privacidade LGPD/GDPR")
+    for fvar in (feat1_var, feat2_var, feat3_var):
+        f_box = tk.Frame(splash_left, bg="#18181B", highlightbackground=BORDER, highlightthickness=1)
+        f_box.pack(fill="x", pady=5)
+        tk.Label(
+            f_box,
+            textvariable=fvar,
+            font=(UI_FONT, 9),
+            fg="#E2E8F0",
+            bg="#18181B",
+            anchor="w",
+            padx=12,
+            pady=8,
+        ).pack(fill="x")
+
+    # Right column: Login CTA + Status
+    splash_right = tk.Frame(
+        splash_cols,
+        bg="#0E0E11",
+        highlightbackground=BORDER,
+        highlightthickness=1,
+        padx=24,
+        pady=20,
+    )
+    splash_right.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
+
+    auth_title_var = tk.StringVar(value="Faça login para ativar")
+    auth_desc_var = tk.StringVar(
+        value="O Coletor BESTLAPS só pode ser ativado após o login na plataforma. Entre na sua conta no navegador para liberar a telemetria em tempo real automaticamente."
+    )
+    auth_btn_var = tk.StringVar(value="🔑  Fazer Login no BESTLAPS  →")
+    auth_wait_var = tk.StringVar(value="●  Aguardando login na plataforma...")
+
+    right_center = tk.Frame(splash_right, bg="#0E0E11")
+    right_center.place(relx=0.5, rely=0.5, anchor="center", relwidth=1.0)
+
+    tk.Label(
+        right_center,
+        textvariable=auth_title_var,
+        font=(UI_FONT, 15, "bold"),
+        fg="#FFFFFF",
+        bg="#0E0E11",
+        justify="center",
+    ).pack(pady=(0, 10))
+    tk.Label(
+        right_center,
+        textvariable=auth_desc_var,
+        font=(UI_FONT, 9),
+        fg="#94A3B8",
+        bg="#0E0E11",
+        wraplength=330,
+        justify="center",
+    ).pack(pady=(0, 24))
+
+    login_glass_btn = create_rounded_glass_button(
+        right_center,
+        text_var=auth_btn_var,
+        command=lambda: webbrowser.open("https://bestlaps.vercel.app/?login=1"),
+        bg_hex=RED,
+        hover_hex="#F87171",
+        border_hex="#FCA5A5",
+        fg_hex="#FFFFFF",
+        parent_bg="#0E0E11",
+        height=46,
+        radius=23,
+    )
+    login_glass_btn.pack(fill="x", padx=6, pady=(0, 18))
+
+    wait_pill = tk.Frame(right_center, bg="#18181B", highlightbackground=BORDER, highlightthickness=1)
+    wait_pill.pack()
+    wait_lbl = tk.Label(
+        wait_pill,
+        textvariable=auth_wait_var,
+        font=(UI_FONT, 8, "bold"),
+        fg="#F59E0B",
+        bg="#18181B",
+        padx=14,
+        pady=6,
+    )
+    wait_lbl.pack()
+
+    # Smooth animation loop for shimmer bar & waiting pill
+    anim_tick = [0]
+
+    def _animate_splash() -> None:
+        if showing_splash[0]:
+            t = anim_tick[0]
+            anim_tick[0] = (t + 1) % 360
+            sw = shimmer_cv.winfo_width()
+            if sw > 10:
+                shimmer_cv.delete("all")
+                shimmer_cv.create_rectangle(0, 0, sw, 3, fill="#1E1E24", outline="")
+                pos = ((t * 7) % (sw + 180)) - 180
+                shimmer_cv.create_rectangle(pos, 0, pos + 110, 3, fill=RED, outline="")
+                shimmer_cv.create_rectangle(pos + 110, 0, pos + 180, 3, fill=CYAN, outline="")
+            wait_lbl.configure(fg="#FBBF24" if (t // 15) % 2 == 0 else "#F59E0B")
+        root.after(45, _animate_splash)
+
+    # ── Main Content Container (only shown when authenticated) ───────────────
+    body = tk.Frame(root, bg=BG)
+    showing_splash = [True]
+    login_splash.pack(fill="both", expand=True, padx=16, pady=12)
+    root.after(60, _animate_splash)
+
+    def _sync_auth_gate() -> None:
+        is_en = current_lang[0] == "en"
+        if is_en:
+            auth_title_var.set("Sign in to activate the Collector")
+            auth_desc_var.set(
+                "The BESTLAPS Collector can only be activated after signing in.\nSign in to your account in the browser to unlock real-time telemetry automatically."
+            )
+            auth_btn_var.set("🔑  Sign In to BESTLAPS  →")
+            auth_wait_var.set("●  Waiting for platform sign-in...")
+        else:
+            auth_title_var.set("Faça login para ativar o Coletor")
+            auth_desc_var.set(
+                "O Coletor BESTLAPS só pode ser ativado após o login na plataforma.\nEntre na sua conta no navegador para liberar a telemetria em tempo real automaticamente."
+            )
+            auth_btn_var.set("🔑  Fazer Login no BESTLAPS  →")
+            auth_wait_var.set("●  Aguardando login na plataforma...")
+
+        if AUTH_AUTHENTICATED and showing_splash[0]:
+            login_splash.pack_forget()
+            body.pack(fill="both", expand=True, padx=16, pady=12)
+            showing_splash[0] = False
+        elif not AUTH_AUTHENTICATED and not showing_splash[0]:
+            body.pack_forget()
+            login_splash.pack(fill="both", expand=True, padx=16, pady=12)
+            showing_splash[0] = True
+        root.after(400, _sync_auth_gate)
+
+    root.after(150, _sync_auth_gate)
+
+    # ── Auto-Update Banner (hidden until a newer version is found) ───────────
+    update_banner = tk.Frame(body, bg="#1A1508", highlightbackground="#F59E0B", highlightthickness=1)
+    update_info: dict[str, str] = {"version": "", "url": "", "notes": ""}
+    update_title_var = tk.StringVar(value="")
+    update_notes_var = tk.StringVar(value="")
+    update_btn_var = tk.StringVar(value="⬇ Atualizar Agora")
+
+    update_left = tk.Frame(update_banner, bg="#1A1508")
+    update_left.pack(side="left", fill="x", expand=True, padx=(12, 8), pady=8)
+    tk.Label(
+        update_left,
+        textvariable=update_title_var,
+        font=(UI_FONT, 9, "bold"),
+        fg="#FBBF24",
+        bg="#1A1508",
+        anchor="w",
+    ).pack(anchor="w")
+    tk.Label(
+        update_left,
+        textvariable=update_notes_var,
+        font=(UI_FONT, 8),
+        fg="#CBD5E1",
+        bg="#1A1508",
+        anchor="w",
+        wraplength=330,
+        justify="left",
+    ).pack(anchor="w", pady=(2, 0))
+
+    def _start_self_update() -> None:
+        url = update_info.get("url") or "https://bestlaps.vercel.app/downloads/BestLapCollector.exe"
+        if not getattr(sys, "frozen", False):
+            webbrowser.open(url)
+            return
+        update_btn.configure(state="disabled")
+        update_btn_var.set("Baixando... 0%")
+
+        def _download_worker() -> None:
+            import urllib.request
+            import subprocess
+            import tempfile
+            try:
+                exe_path = os.path.abspath(sys.executable)
+                exe_dir = os.path.dirname(exe_path)
+                new_exe = os.path.join(exe_dir, "BestLapCollector_new.exe")
+                import ssl
+                req = urllib.request.Request(url, headers={"User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}"})
+                try:
+                    resp_ctx = urllib.request.urlopen(req, timeout=30)
+                except Exception:
+                    resp_ctx = urllib.request.urlopen(req, timeout=30, context=ssl._create_unverified_context())
+                with resp_ctx as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    with open(new_exe, "wb") as out_f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            downloaded += len(chunk)
+                            if total > 0:
+                                pct = min(100, int(downloaded * 100 / total))
+                                root.after(0, lambda p=pct: update_btn_var.set(f"Baixando... {p}%"))
+                # Create hidden batch script with retry loop to wait until old exe exits,
+                # remove old exe, move new exe into exact same path, relaunch it, and self-delete.
+                bat_path = os.path.join(tempfile.gettempdir(), "bestlaps_updater.bat")
+                bat_content = (
+                    "@echo off\r\n"
+                    "setlocal\r\n"
+                    "set _MEIPASS=\r\n"
+                    "set _MEIPASS2=\r\n"
+                    "set TCL_LIBRARY=\r\n"
+                    "set TK_LIBRARY=\r\n"
+                    "set PYTHONHOME=\r\n"
+                    "set /a tries=0\r\n"
+                    ":retry\r\n"
+                    "timeout /t 1 /nobreak >nul\r\n"
+                    f'del /F /Q "{exe_path}" >nul 2>&1\r\n'
+                    f'if exist "{exe_path}" (\r\n'
+                    "  set /a tries+=1\r\n"
+                    "  if %tries% LSS 25 goto retry\r\n"
+                    ")\r\n"
+                    f'move /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
+                    f'if exist "{exe_path}" start "" "{exe_path}"\r\n'
+                    f'del /F /Q "{new_exe}" >nul 2>&1\r\n'
+                    'del /F /Q "%~f0" >nul 2>&1\r\n'
+                )
+                with open(bat_path, "w", encoding="utf-8") as bf:
+                    bf.write(bat_content)
+                root.after(0, lambda: update_btn_var.set("Reiniciando..."))
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.upper() not in ("_MEIPASS", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME")
+                }
+                subprocess.Popen(
+                    ["cmd", "/c", bat_path],
+                    env=clean_env,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                    close_fds=True,
+                )
+                root.after(250, root.destroy)
+            except Exception:
+                # Fallback: open download URL in browser
+                root.after(0, lambda: (
+                    update_btn.configure(state="normal"),
+                    update_btn_var.set("⬇ Baixar no Navegador"),
+                    webbrowser.open(url),
+                ))
+
+        threading.Thread(target=_download_worker, daemon=True).start()
+
+    update_btn = tk.Button(
+        update_banner,
+        textvariable=update_btn_var,
+        command=_start_self_update,
+        font=(UI_FONT, 8, "bold"),
+        fg="#09090B",
+        bg="#F59E0B",
+        activebackground="#D97706",
+        activeforeground="#09090B",
+        relief="flat",
+        padx=12,
+        pady=6,
+        cursor="hand2",
+    )
+    update_btn.pack(side="right", padx=(0, 12), pady=8)
+
+    def _parse_semver(v: str) -> tuple[int, ...]:
+        parts = []
+        for p in str(v or "").strip().lstrip("vV").split("."):
+            digits = "".join(ch for ch in p if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        return tuple(parts)
+
+    version_status_var = tk.StringVar(value=f"v{COLLECTOR_VERSION} · Verificando...")
+    version_status_lbl_ref: list[Any] = [None]
+    check_upd_btn_ref: list[Any] = [None]
+
+    def _set_version_status(text: str, color: str) -> None:
+        version_status_var.set(text)
+        lbl = version_status_lbl_ref[0]
+        if lbl is not None:
+            try:
+                lbl.configure(fg=color)
+            except Exception:
+                pass
+
+    def _fetch_version_json() -> dict[str, Any]:
+        import ssl
+        import time as _t
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"{VERSION_CHECK_URL}?t={int(_t.time())}",
+            headers={"User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}", "Cache-Control": "no-cache"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception:
+            # Fallback for PyInstaller bundles where Windows CA store isn't auto-loaded by OpenSSL
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    def _check_once(manual: bool = False) -> bool:
+        if manual:
+            root.after(0, lambda: _set_version_status("Verificando atualizações...", CYAN))
+            btn = check_upd_btn_ref[0]
+            if btn is not None:
+                root.after(0, lambda: btn.configure(state="disabled", text="Verificando..."))
+        try:
+            data = _fetch_version_json()
+            remote_ver = str(data.get("version") or "").strip()
+            dl_url = str(data.get("downloadUrl") or "https://bestlaps.vercel.app/downloads/BestLapCollector.exe").strip()
+            notes = str(data.get("notes") or "Melhorias de desempenho e compatibilidade.").strip()
+            if remote_ver and _parse_semver(remote_ver) > _parse_semver(COLLECTOR_VERSION):
+                update_info["version"] = remote_ver
+                update_info["url"] = dl_url
+                update_info["notes"] = notes
+
+                def _show_banner() -> None:
+                    global UPDATE_REQUIRED, RECORDING_ENABLED
+                    _set_version_status(f"⚠ Nova versão v{remote_ver}", AMBER)
+                    btn = check_upd_btn_ref[0]
+                    if btn is not None:
+                        btn.configure(
+                            state="normal",
+                            text=f"⬇ Atualizar p/ v{remote_ver}",
+                            bg="#F59E0B",
+                            fg="#09090B",
+                            command=_start_self_update,
+                        )
+                    if UPDATE_REQUIRED:
+                        return
+                    UPDATE_REQUIRED = True
+                    RECORDING_ENABLED = False
+                    update_title_var.set(f"⚠ Atualização obrigatória: v{remote_ver}")
+                    update_notes_var.set(notes)
+                    update_banner.pack(fill="x", pady=(0, 10), before=status_card)
+                    apply_ui_state()
+                    if MAIN_LOOP is not None and MAIN_LOOP.is_running():
+                        asyncio.run_coroutine_threadsafe(
+                            broadcast(
+                                {
+                                    "type": "status",
+                                    "connected": ACC_CONNECTED,
+                                    "inTrack": ACC_IN_TRACK,
+                                    "recording": False,
+                                }
+                            ),
+                            MAIN_LOOP,
+                        )
+                    root.update_idletasks()
+                    req_h = root.winfo_reqheight()
+                    cur_w = root.winfo_width()
+                    if req_h > root.winfo_height():
+                        root.geometry(f"{cur_w}x{min(req_h + 12, root.winfo_screenheight() - 60)}")
+
+                root.after(0, _show_banner)
+                return True
+
+            def _mark_up_to_date() -> None:
+                _set_version_status(f"✓ Atualizado (v{COLLECTOR_VERSION})", GREEN)
+                btn = check_upd_btn_ref[0]
+                if btn is not None:
+                    btn.configure(state="normal", text="🔄 Verificar Atualização")
+
+            root.after(0, _mark_up_to_date)
+            return False
+        except Exception:
+            def _mark_offline() -> None:
+                _set_version_status(f"v{COLLECTOR_VERSION} · Sem conexão", MUTED)
+                btn = check_upd_btn_ref[0]
+                if btn is not None:
+                    btn.configure(state="normal", text="🔄 Verificar Atualização")
+
+            root.after(0, _mark_offline)
+            raise
+
+    def _check_for_updates() -> None:
+        import time as _t
+
+        while True:
+            try:
+                found = _check_once(manual=False)
+                if found:
+                    return
+                _t.sleep(600)  # Re-check every 10 minutes while collector stays open
+            except Exception:
+                _t.sleep(20)  # Retry in 20s if network was temporarily unavailable
+
+    def _trigger_manual_update_check() -> None:
+        threading.Thread(target=lambda: _check_once(manual=True), daemon=True).start()
+
+    threading.Thread(target=_check_for_updates, daemon=True).start()
+
+    # ── Status & Controls Card ───────────────────────────────────────────────
+    status_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    status_card.pack(fill="x", pady=(0, 12))
+
+    status_top = tk.Frame(status_card, bg=CARD)
+    status_top.pack(fill="x", padx=14, pady=(12, 6))
+
+    status_var = tk.StringVar(value="● COLETOR ATIVO")
+    status_lbl = tk.Label(
+        status_top,
+        textvariable=status_var,
+        font=(UI_FONT, 11, "bold"),
+        fg=GREEN,
+        bg=CARD,
+    )
+    status_lbl.pack(side="left")
+
+    conn_var = tk.StringVar(value="Aguardando simulador • 0 aba(s)")
+    conn_lbl = tk.Label(
+        status_top,
+        textvariable=conn_var,
+        font=(UI_FONT, 8),
+        fg=MUTED,
+        bg=CARD,
+    )
+    conn_lbl.pack(side="right")
+
+    def apply_ui_state() -> None:
+        if UPDATE_REQUIRED:
+            status_var.set("● ATUALIZAÇÃO OBRIGATÓRIA")
+            status_lbl.configure(fg=AMBER)
+            btn_toggle.configure(
+                text="🔒 Atualização Obrigatória",
+                bg="#27272A",
+                activebackground="#27272A",
+                fg="#94A3B8",
+                state="disabled",
+                cursor="arrow",
+            )
+        elif RECORDING_ENABLED:
+            status_var.set("● COLETOR ATIVO")
+            status_lbl.configure(fg=GREEN)
+            btn_toggle.configure(
+                text="Desativar Coletor",
+                bg=RED,
+                activebackground="#DC2626",
+                fg="#FFFFFF",
+                state="normal",
+                cursor="hand2",
+            )
+        else:
+            status_var.set("● COLETOR DESATIVADO")
+            status_lbl.configure(fg=AMBER)
+            btn_toggle.configure(
+                text="Ativar Coletor",
+                bg=GREEN,
+                activebackground="#16A34A",
+                fg="#FFFFFF",
+                state="normal",
+                cursor="hand2",
+            )
+
+    def toggle() -> None:
+        global RECORDING_ENABLED
+        if UPDATE_REQUIRED:
+            return
+        RECORDING_ENABLED = not RECORDING_ENABLED
+        apply_ui_state()
+        if MAIN_LOOP is not None and MAIN_LOOP.is_running():
+            asyncio.run_coroutine_threadsafe(
+                broadcast(
+                    {
+                        "type": "status",
+                        "connected": ACC_CONNECTED,
+                        "inTrack": ACC_IN_TRACK,
+                        "recording": RECORDING_ENABLED,
+                    }
+                ),
+                MAIN_LOOP,
+            )
+
+    btn_row = tk.Frame(status_card, bg=CARD)
+    btn_row.pack(fill="x", padx=14, pady=(4, 12))
+
+    btn_toggle = tk.Button(
+        btn_row,
+        text="Desativar Coletor",
+        command=toggle,
+        font=(UI_FONT, 10, "bold"),
+        fg="#FFFFFF",
+        bg=RED,
+        activebackground="#DC2626",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        pady=7,
+        cursor="hand2",
+    )
+    btn_toggle.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    tk.Button(
+        btn_row,
+        text="🌐 Abrir BESTLAPS ↗",
+        command=lambda: webbrowser.open("https://bestlaps.vercel.app/"),
+        font=(UI_FONT, 9, "bold"),
+        fg=CYAN,
+        bg="#10252C",
+        activebackground="#163540",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=14,
+        pady=7,
+        cursor="hand2",
+    ).pack(side="right")
+
+    # ── Supported Simulators (Game Covers) ───────────────────────────────────
+    tk.Label(
+        body,
+        text="SIMULADORES SUPORTADOS",
+        font=(UI_FONT, 8, "bold"),
+        fg=MUTED,
+        bg=BG,
+    ).pack(anchor="w", pady=(0, 6))
+
+    sims_frame = tk.Frame(body, bg=BG)
+    sims_frame.pack(fill="x", pady=(0, 12))
+
+    sim_specs = [
+        ("ACC", "STABLE", "#22C55E", "#0E2A1A", "PC", "assets/acc.jpg"),
+        ("AC", "BETA", AMBER, "#2B210B", "PC", "assets/ac.jpg"),
+        ("LMU", "BETA", AMBER, "#2B210B", "PC", "assets/lmu.jpg"),
+        ("iRacing", "BETA", AMBER, "#2B210B", "PC · 360Hz", "assets/iracing.jpg"),
+        ("AMS2", "BETA", AMBER, "#2B210B", "PC", "assets/ams2.jpg"),
+        ("GT7", "BETA", AMBER, "#2B210B", "PS5 · PS4", "assets/gt7.png"),
+        ("FH5", "BETA", AMBER, "#2B210B", "PC · PS5 · Xbox", "assets/fh5.jpg"),
+        ("FH6", "BETA", AMBER, "#2B210B", "PC · PS5 · Xbox", "assets/fh5.jpg"),
+        ("Forza", "ALPHA", PURPLE, "#261738", "PC · Xbox", "assets/forza.jpg"),
+        ("F1 24", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
+        ("F1 25", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
+        ("RaceRoom", "ALPHA", PURPLE, "#261738", "PC", "assets/raceroom.jpg"),
+    ]
+    cover_refs: list[ImageTk.PhotoImage] = []
+    sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
+
+    for idx_s, (sim_name, badge, badge_fg, badge_bg, platforms, img_rel) in enumerate(sim_specs):
+        r = idx_s // 4
+        c = idx_s % 4
+        card = tk.Frame(sims_frame, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        card.grid(row=r, column=c, sticky="nsew", padx=3, pady=3)
+        sims_frame.grid_columnconfigure(c, weight=1)
+
+        img_path = resource_path(img_rel)
+        if os.path.exists(img_path):
+            try:
+                pil_img = Image.open(img_path).convert("RGB").resize((152, 54), Image.Resampling.LANCZOS)
+                tk_img = ImageTk.PhotoImage(pil_img)
+                cover_refs.append(tk_img)
+                tk.Label(card, image=tk_img, bg=CARD, bd=0).pack(fill="x")
+            except Exception:
+                pass
+
+        meta = tk.Frame(card, bg=CARD)
+        meta.pack(fill="x", padx=6, pady=(4, 1))
+        tk.Label(meta, text=sim_name, font=(UI_FONT, 8, "bold"), fg=TEXT, bg=CARD).pack(side="left")
+        badge_lbl = tk.Label(
+            meta,
+            text=f" {badge} ",
+            font=(UI_FONT, 7, "bold"),
+            fg=badge_fg,
+            bg=badge_bg,
+            padx=2,
+            pady=0,
+        )
+        badge_lbl.pack(side="right")
+        sim_card_widgets[sim_name] = (card, badge_lbl, f" {badge} ", badge_fg, badge_bg)
+
+        tk.Label(
+            card,
+            text=platforms,
+            font=(UI_FONT, 7),
+            fg=MUTED,
+            bg=CARD,
+            anchor="w",
+        ).pack(fill="x", padx=6, pady=(0, 4))
+
+    # Keep image references alive on root
+    root._cover_refs = cover_refs  # type: ignore[attr-defined]
+
+    # ── Purpose & Security Info Card ─────────────────────────────────────────
+    info_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    info_card.pack(fill="x", pady=(0, 10))
+
+    tk.Label(
+        info_card,
+        text="PARA QUE SERVE & SEGURANÇA",
+        font=(UI_FONT, 8, "bold"),
+        fg=CYAN,
+        bg=CARD,
+    ).pack(anchor="w", padx=12, pady=(10, 4))
+
+    tk.Label(
+        info_card,
+        text=(
+            "Lê exclusivamente a memória compartilhada de telemetria dos simuladores\n"
+            "(velocidade, pedais, pneus, traçado e tempos) e envia localmente ao seu\n"
+            "navegador via ws://localhost:8765. Não acessa arquivos pessoais nem senhas."
+        ),
+        font=(UI_FONT, 8),
+        fg="#CBD5E1",
+        bg=CARD,
+        justify="left",
+    ).pack(anchor="w", padx=12, pady=(0, 10))
+
+    def open_privacy_modal() -> None:
+        modal = tk.Toplevel(root)
+        modal.title("Segurança & Política de Privacidade (LGPD) — BESTLAPS")
+        modal.geometry("520x460")
+        modal.configure(bg=BG)
+        modal.transient(root)
+        modal.grab_set()
+
+        tk.Label(
+            modal,
+            text="SEGURANÇA & PRIVACIDADE (LGPD)",
+            font=(UI_FONT, 11, "bold"),
+            fg=TEXT,
+            bg=BG,
+        ).pack(pady=(12, 2))
+
+        tk.Label(
+            modal,
+            text="Lei Geral de Proteção de Dados — Lei nº 13.709/2018",
+            font=(UI_FONT, 8),
+            fg=MUTED,
+            bg=BG,
+        ).pack(pady=(0, 8))
+
+        text_frame = tk.Frame(modal, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        text_frame.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+
+        scrollbar = tk.Scrollbar(text_frame)
+        scrollbar.pack(side="right", fill="y")
+
+        txt = tk.Text(
+            text_frame,
+            wrap="word",
+            yscrollcommand=scrollbar.set,
+            bg=CARD,
+            fg="#E2E8F0",
+            font=(UI_FONT, 8),
+            relief="flat",
+            padx=12,
+            pady=10,
+            borderwidth=0,
+        )
+        scrollbar.config(command=txt.yview)
+
+        policy_text = (
+            "1. FINALIDADE DO BESTLAPS COLLECTOR\n"
+            "O BESTLAPS Collector é um utilitário local criado exclusivamente para ler dados "
+            "técnicos de telemetria da memória compartilhada (Shared Memory) dos simuladores "
+            "Assetto Corsa (AC), Assetto Corsa Competizione (ACC) e Le Mans Ultimate (LMU) — "
+            "incluindo velocidade, RPM, marchas, pedais, volante, pneus, traçado e tempos de volta — "
+            "e transmiti-los em tempo real para o painel web em https://bestlaps.vercel.app/.\n\n"
+            "2. SEGURANÇA E PROCESSAMENTO LOCAL\n"
+            "• A comunicação ocorre exclusivamente em rede local via WebSocket (ws://localhost:8765).\n"
+            "• O coletor NÃO lê, modifica ou transmite arquivos pessoais, senhas, câmera, microfone, "
+            "capturas de tela ou dados de outros aplicativos.\n"
+            "• Não há execução de código remoto, mineração ou compartilhamento com terceiros.\n"
+            "• Você pode desativar ou encerrar a coleta instantaneamente a qualquer momento.\n\n"
+            "3. DADOS TRATADOS E BASE LEGAL (LGPD — LEI Nº 13.709/2018)\n"
+            "• Dados técnicos de telemetria: armazenados localmente no seu computador e exibidos no "
+            "seu navegador.\n"
+            "• Dados de conta e ranking (quando autenticado no site): nome de piloto, e-mail e voltas "
+            "salvas/compartilhadas no ranking, tratados sob as bases legais de consentimento do titular "
+            "(Art. 7º, I) e execução de serviço solicitado (Art. 7º, V).\n\n"
+            "4. DIREITOS DO TITULAR (ART. 18 DA LGPD)\n"
+            "Você tem direito a, a qualquer momento:\n"
+            "• Confirmar a existência de tratamento e acessar seus dados;\n"
+            "• Corrigir dados incompletos, inexatos ou desatualizados;\n"
+            "• Solicitar anonimização, bloqueio ou eliminação de dados e voltas;\n"
+            "• Solicitar portabilidade dos seus arquivos de telemetria (.json);\n"
+            "• Revogar o consentimento e excluir sua conta ou voltas diretamente pela plataforma.\n\n"
+            "5. CONTATO E TRANSPARÊNCIA\n"
+            "Acesse https://bestlaps.vercel.app/ para gerenciar sua conta, suas voltas e consultar "
+            "informações atualizadas sobre privacidade e segurança."
+        )
+        txt.insert("1.0", policy_text)
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True)
+
+        tk.Button(
+            modal,
+            text="Fechar",
+            command=modal.destroy,
+            font=(UI_FONT, 9, "bold"),
+            fg="#FFFFFF",
+            bg="#27272A",
+            activebackground="#3F3F46",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=18,
+            pady=6,
+            cursor="hand2",
+        ).pack(pady=(0, 12))
+
+    # ── Footer Bar ───────────────────────────────────────────────────────────
+    footer = tk.Frame(body, bg=BG)
+    footer.pack(fill="x", side="bottom")
+
+    tk.Button(
+        footer,
+        text="🔒 Privacidade & LGPD",
+        command=open_privacy_modal,
+        font=(UI_FONT, 8),
+        fg=MUTED,
+        bg=CARD,
+        activebackground="#27272A",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=10,
+        pady=5,
+        cursor="hand2",
+    ).pack(side="left")
+
+    version_status_lbl = tk.Label(
+        footer,
+        textvariable=version_status_var,
+        font=(UI_FONT, 8, "bold"),
+        fg=MUTED,
+        bg=BG,
+    )
+    version_status_lbl.pack(side="left", padx=(10, 6))
+    version_status_lbl_ref[0] = version_status_lbl
+
+    check_upd_btn = tk.Button(
+        footer,
+        text="🔄 Verificar Atualização",
+        command=_trigger_manual_update_check,
+        font=(UI_FONT, 8, "bold"),
+        fg=CYAN,
+        bg=CARD,
+        activebackground="#27272A",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=10,
+        pady=5,
+        cursor="hand2",
+    )
+    check_upd_btn.pack(side="left", padx=(0, 8))
+    check_upd_btn_ref[0] = check_upd_btn
+
+    tk.Button(
+        footer,
+        text="Sair",
+        command=root.destroy,
+        font=(UI_FONT, 8, "bold"),
+        fg="#E2E8F0",
+        bg="#27272A",
+        activebackground="#3F3F46",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=14,
+        pady=5,
+        cursor="hand2",
+    ).pack(side="right")
+
+    if current_lang[0] == "en":
+        root.after(150, lambda: _apply_widget_tree_lang(root, "en"))
+
+    last_ui_state = [RECORDING_ENABLED]
+    last_active_card = [("", "")]
+    proc_check_counter = [0]
+    detected_proc_game = [""]
+
+    SIM_PROCESS_MAP = {
+        "ac2-win64-shipping.exe": "ACC",
+        "acs.exe": "AC",
+        "le mans ultimate.exe": "LMU",
+        "lemansultimate.exe": "LMU",
+        "iracingsim64dx11.exe": "iRacing",
+        "iracingsim64.exe": "iRacing",
+        "ams2avx.exe": "AMS2",
+        "ams2.exe": "AMS2",
+        "forza_gaming.desktop.x64_release_final.exe": "Forza",
+        "forzamotorsport.exe": "Forza",
+        "forzahorizon5.exe": "FH5",
+        "forzahorizon6.exe": "FH6",
+        "f1_24.exe": "F1 24",
+        "f1_25.exe": "F1 25",
+        "rrre.exe": "RaceRoom",
+        "rrre64.exe": "RaceRoom",
+    }
+
+    def _detect_running_sim_process() -> str:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if not snap or snap == wintypes.HANDLE(-1).value:
+                return ""
+            try:
+                pe = PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        exe = pe.szExeFile.lower()
+                        if exe in SIM_PROCESS_MAP:
+                            return SIM_PROCESS_MAP[exe]
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            pass
+        return ""
+
+    def _match_sim_card(game_str: str) -> str:
+        g = (game_str or "").strip().upper()
+        if not g:
+            return ""
+        if g in ("F1 24", "F1_24"):
+            return "F1 24"
+        if g in ("F1 25", "F1_25", "F1"):
+            return "F1 25"
+        if g in ("FH5", "FH5/6"):
+            return "FH5"
+        if g == "FH6":
+            return "FH6"
+        if g == "IRACING":
+            return "iRacing"
+        if g == "FORZA":
+            return "Forza"
+        for k in sim_card_widgets:
+            if k.upper() == g:
+                return k
+        return ""
+
+    def sync_ui() -> None:
+        if RECORDING_ENABLED != last_ui_state[0]:
+            last_ui_state[0] = RECORDING_ENABLED
+            apply_ui_state()
+
+        # Every ~1.5s, scan running Windows processes so we show the open game even in the menu
+        if proc_check_counter[0] % 6 == 0:
+            detected_proc_game[0] = _detect_running_sim_process()
+        proc_check_counter[0] += 1
+
+        telem_card = _match_sim_card(ACTIVE_GAME) if ACC_CONNECTED else ""
+        active_card = telem_card or detected_proc_game[0]
+        mode_tag = "live" if telem_card else ("open" if active_card else "")
+
+        if (active_card, mode_tag) != last_active_card[0]:
+            last_active_card[0] = (active_card, mode_tag)
+            for name, (card_w, badge_w, def_txt, def_fg, def_bg) in sim_card_widgets.items():
+                if name == active_card and mode_tag == "live":
+                    card_w.configure(highlightbackground=GREEN, highlightthickness=2)
+                    badge_w.configure(text=" ● ATIVO ", fg=GREEN, bg="#0D2B1A")
+                elif name == active_card and mode_tag == "open":
+                    card_w.configure(highlightbackground=CYAN, highlightthickness=2)
+                    badge_w.configure(text=" ● ABERTO ", fg=CYAN, bg="#0C242C")
+                else:
+                    card_w.configure(highlightbackground=BORDER, highlightthickness=1)
+                    badge_w.configure(text=def_txt, fg=def_fg, bg=def_bg)
+
+        if ACC_CONNECTED and (telem_card or ACTIVE_GAME):
+            sim_txt = f"{telem_card or ACTIVE_GAME} · {'Em pista' if ACC_IN_TRACK else 'Conectado'}"
+        elif detected_proc_game[0]:
+            sim_txt = f"{detected_proc_game[0]} aberto (no menu)"
+        else:
+            sim_txt = "Aguardando sim"
+        conn_var.set(f"{sim_txt} • {len(CLIENTS)} aba(s)")
+        root.after(250, sync_ui)
+
+    # Keep exact horizontal rectangular desktop size (fixed, non-resizable)
+    root.update_idletasks()
+    fit_w = win_w
+    fit_h = win_h
+    fit_x = max(0, (screen_w - fit_w) // 2)
+    fit_y = max(0, (screen_h - fit_h) // 2)
+    root.geometry(f"{fit_w}x{fit_h}+{fit_x}+{fit_y}")
+    root.resizable(False, False)
+
+    # ── Animated High-Speed Racing Intro Splash Screen ───────────────────────
+    splash = tk.Frame(root, bg="#08080A")
+    splash.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+    # Full-window high-speed wind-tunnel canvas (streaks flying right-to-left)
+    speed_bg = tk.Canvas(splash, bg="#08080A", highlightthickness=0, bd=0)
+    speed_bg.place(relx=0, rely=0, relwidth=1, relheight=1)
+    import random as _rnd
+    _streaks = [
+        {
+            "x": _rnd.randint(0, fit_w),
+            "y": _rnd.randint(14, max(40, fit_h - 14)),
+            "len": _rnd.randint(60, 220),
+            "spd": _rnd.randint(24, 68),
+            "col": _rnd.choice(["#EF4444", "#00E5FF", "#3F3F46", "#27272A", "#991B1B"]),
+            "w": _rnd.choice([1, 1, 2]),
+        }
+        for _ in range(30)
+    ]
+
+    tk.Frame(splash, bg=RED, height=4).pack(fill="x", side="top")
+
+    splash_center = tk.Frame(splash, bg="#0B0B0E", highlightbackground="#27272A", highlightthickness=1, padx=40, pady=28)
+    splash_center.place(relx=0.5, rely=0.47, anchor="center")
+
+    splash_logo_holder = tk.Frame(splash_center, bg="#0B0B0E")
+    splash_logo_holder.pack(pady=(0, 12))
+    if os.path.exists(logo_png_path):
+        try:
+            s_img = Image.open(logo_png_path).convert("RGBA")
+            s_h = 62
+            s_w = max(1, int(round(s_img.width * s_h / max(1, s_img.height))))
+            s_img = s_img.resize((s_w, s_h), Image.Resampling.LANCZOS)
+            tk_s_logo = ImageTk.PhotoImage(s_img)
+            root._splash_logo_ref = tk_s_logo  # type: ignore[attr-defined]
+            tk.Label(splash_logo_holder, image=tk_s_logo, bg="#0B0B0E", bd=0).pack()
+        except Exception:
+            tk.Label(
+                splash_logo_holder,
+                text="BESTLAPS",
+                font=(UI_FONT, 30, "bold"),
+                fg=TEXT,
+                bg="#0B0B0E",
+            ).pack()
+    else:
+        tk.Label(
+            splash_logo_holder,
+            text="BESTLAPS",
+            font=(UI_FONT, 30, "bold"),
+            fg=TEXT,
+            bg="#0B0B0E",
+        ).pack()
+
+    speed_readout_var = tk.StringVar(value="000 KM/H  •  100/360 HZ")
+    tk.Label(
+        splash_center,
+        textvariable=speed_readout_var,
+        font=("Consolas", 11, "bold"),
+        fg=CYAN,
+        bg="#0B0B0E",
+    ).pack(pady=(0, 14))
+
+    # 15-LED F1/GT3 RPM Shift-Light Bar
+    rpm_canvas = tk.Canvas(splash_center, width=310, height=22, bg="#0B0B0E", highlightthickness=0)
+    rpm_canvas.pack(pady=(0, 14))
+    led_ids: list[int] = []
+    led_colors = (["#22C55E"] * 5) + (["#F59E0B"] * 5) + (["#EF4444"] * 5)
+    for i in range(15):
+        x0 = 6 + i * 20
+        lid = rpm_canvas.create_oval(x0, 4, x0 + 14, 18, fill="#1E1E24", outline="#27272A", width=1)
+        led_ids.append(lid)
+
+    # Neon Progress Bar
+    prog_canvas = tk.Canvas(splash_center, width=310, height=6, bg="#18181B", highlightthickness=0)
+    prog_canvas.pack(pady=(0, 10))
+    prog_bar = prog_canvas.create_rectangle(0, 0, 0, 6, fill="#EF4444", width=0)
+
+    splash_status_var = tk.StringVar(value="INICIALIZANDO TELEMETRIA 100/360 HZ...")
+    tk.Label(
+        splash_center,
+        textvariable=splash_status_var,
+        font=(UI_FONT, 8, "bold"),
+        fg="#94A3B8",
+        bg="#0B0B0E",
+    ).pack()
+
+    tk.Label(
+        splash,
+        text=f"v{COLLECTOR_VERSION}  •  12 SIMULADORES  •  0% GPU",
+        font=("Consolas", 8),
+        fg="#52525B",
+        bg="#08080A",
+    ).pack(side="bottom", pady=14)
+
+    splash_step = [0]
+    TOTAL_SPLASH_STEPS = 42  # ~1.47s at 35ms/frame
+
+    def _animate_intro_splash() -> None:
+        step = splash_step[0]
+        if step > TOTAL_SPLASH_STEPS:
+            try:
+                splash.destroy()
+            except Exception:
+                pass
+            return
+
+        pct = step / float(TOTAL_SPLASH_STEPS)
+        # Render high-speed wind-tunnel streaks accelerating with pct
+        speed_bg.delete("all")
+        accel = 0.7 + pct * 1.9
+        for st in _streaks:
+            st["x"] -= int(st["spd"] * accel)
+            if st["x"] + st["len"] < 0:
+                st["x"] = fit_w + _rnd.randint(10, 160)
+                st["y"] = _rnd.randint(14, max(40, fit_h - 14))
+            speed_bg.create_line(
+                st["x"], st["y"], st["x"] + int(st["len"] * accel), st["y"],
+                fill=st["col"], width=st["w"]
+            )
+
+        kmh = int(round(328 * (pct ** 0.75)))
+        speed_readout_var.set(f"{kmh:03d} KM/H  •  100/360 HZ")
+
+        # Light up RPM LEDs progressively + flash at peak RPM
+        lit = int(round(pct * 15))
+        flash_on = pct >= 0.90 and (step % 2 == 0)
+        for idx_led, lid in enumerate(led_ids):
+            if flash_on:
+                rpm_canvas.itemconfig(lid, fill="#00E5FF", outline="#00E5FF")
+            elif idx_led < lit:
+                rpm_canvas.itemconfig(lid, fill=led_colors[idx_led], outline=led_colors[idx_led])
+            else:
+                rpm_canvas.itemconfig(lid, fill="#1E1E24", outline="#27272A")
+
+        # Update progress bar & telemetry boot messages
+        prog_canvas.coords(prog_bar, 0, 0, int(310 * pct), 6)
+        if pct < 0.35:
+            splash_status_var.set("INICIALIZANDO TELEMETRIA 100/360 HZ...")
+        elif pct < 0.70:
+            splash_status_var.set("CALIBRANDO 12 SIMULADORES (PC · PS5 · XBOX)...")
+        elif pct < 0.92:
+            splash_status_var.set("CONECTANDO PIT WALL WEBSOCKET (WS:8765)...")
+        else:
+            splash_status_var.set("PRONTO PARA A PISTA!")
+
+        splash_step[0] += 1
+        root.after(35, _animate_intro_splash)
+
+    root.after(35, _animate_intro_splash)
+    root.after(250, sync_ui)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        if "--overlay" in sys.argv:
+            sys.argv.remove("--overlay")
+            import overlay_window
+            overlay_window.main()
+        elif "--no-gui" in sys.argv:
+            asyncio.run(main())
+        else:
+            run_gui()
+    except KeyboardInterrupt:
+        print("\n[ACC COLLECTOR] Stopped by user.")
+        sys.exit(0)

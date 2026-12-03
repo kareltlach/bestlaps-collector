@@ -1,0 +1,527 @@
+"""
+Lap Recorder for ACC Telemetry.
+Records 60Hz telemetry points when AC_LIVE (status == 2) and not in pit (isInPit == 0).
+Detects lap completion, computes exact S1/S2/S3 sector times, ignores incomplete out-laps,
+saves laps to /collector/laps/ACC_{track}_{car}_{lapTime}.json, and returns completed lap payloads.
+"""
+
+import json
+import math
+import os
+import subprocess
+import time
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from acc_reader import ACCSnapshot
+
+
+def _clean_str(val: str) -> str:
+    return val.split("\x00", 1)[0].strip()
+
+
+def _sanitize_filename(val: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", val).strip("_") or "unknown"
+
+
+def _format_lap_time_filename(ms: int) -> str:
+    if ms <= 0:
+        return "0_00_000"
+    minutes = ms // 60000
+    seconds = (ms % 60000) // 1000
+    millis = ms % 1000
+    return f"{minutes}_{seconds:02d}_{millis:03d}"
+
+
+def convert_acc_gear(raw_gear: int) -> int:
+    """
+    ACC raw gear: 0 = Reverse, 1 = Neutral, 2 = 1st, 3 = 2nd, ...
+    Converted gear: -1 = Reverse, 0 = Neutral, 1 = 1st, 2 = 2nd, ...
+    """
+    return raw_gear - 1
+
+
+AC_SESSION_TYPE_MAP: Dict[int, str] = {
+    0: "Treino",
+    1: "Classificação",
+    2: "Corrida",
+    3: "Hotlap",
+    4: "Time Attack",
+    5: "Drift",
+    6: "Drag",
+    7: "Hotstint",
+    8: "Superpole de Hotlap",
+}
+
+
+def map_session_type(raw_session: int) -> str:
+    return AC_SESSION_TYPE_MAP.get(int(raw_session), "")
+
+
+class LapRecorder:
+    def __init__(self, laps_dir: Optional[Path] = None) -> None:
+        self.laps_dir = laps_dir or (Path(__file__).resolve().parent / "laps")
+        self.laps_dir.mkdir(parents=True, exist_ok=True)
+
+        self._points: List[Dict[str, Any]] = []
+        self._last_completed_laps: Optional[int] = None
+        self._last_norm_pos: Optional[float] = None
+        self._last_sector_index: int = 0
+        self._sector_times_ms: List[int] = [0, 0, 0]
+        self._lap_started_cleanly: bool = False
+        self._lap_is_valid: bool = True
+        self._lap_air_temp: float = 0.0
+        self._lap_road_temp: float = 0.0
+        self._lap_tyre_compound: str = ""
+        self._last_saved_lap_num: int = -1  # guard against double-save
+        self._fuel_at_lap_start: float = 0.0  # litres at start of this lap
+        self._invalid_point: Optional[Dict[str, float]] = None
+        self._cached_game: str = "ACC"
+        self._last_game_check: float = 0.0
+        self._lap_cross_cooldown: int = 0  # ticks to ignore secondary lap-cross signal (e.g. iRacing LapCompleted vs LapDistPct 1-tick desync)
+        # Pit stop & maintenance duration tracking (all simulators)
+        self._pit_lane_enter_ts: Optional[float] = None
+        self._pit_service_start_ts: Optional[float] = None
+        self._pit_service_accum_ms: int = 0
+        self._pit_box_point: Optional[Dict[str, float]] = None
+        self._pending_pit_stop: Optional[Dict[str, Any]] = None
+
+    def _detect_active_game(self, sm_version: str = "") -> str:
+        if sm_version in (
+            "GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6",
+            "F1", "F1 23", "F1 24", "F1 25", "F1 26",
+            "RaceRoom", "iRacing", "LMU", "AMS2",
+        ):
+            return sm_version
+        now = time.time()
+        if now - self._last_game_check < 3.0:
+            return self._cached_game
+        self._last_game_check = now
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/NH"],
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,
+                text=True,
+            )
+            low = out.lower()
+            if "ams2" in low or "automobilista" in low:
+                self._cached_game = "AMS2"
+            elif "iracingsim" in low or "iracing" in low:
+                self._cached_game = "iRacing"
+            elif "lemansultimate" in low or "le mans ultimate" in low:
+                self._cached_game = "LMU"
+            elif "acs.exe" in low or "acs_x86.exe" in low:
+                self._cached_game = "AC"
+            else:
+                self._cached_game = "ACC"
+        except Exception:
+            self._cached_game = "ACC"
+        return self._cached_game
+
+    def reset_current_lap(self) -> None:
+        self._points = []
+        self._sector_times_ms = [0, 0, 0]
+        self._lap_is_valid = True
+        self._invalid_point = None
+
+    def process_snapshot(self, snap: ACCSnapshot) -> Dict[str, Any]:
+        """
+        Processes a 60Hz ACC snapshot.
+        Returns a dict with:
+          - live_telemetry: dict for real-time HUD streaming
+          - completed_lap: optional full lap dict if a lap just finished
+        """
+        g = snap.graphics
+        p = snap.physics
+        s = snap.static
+
+        status = g.status  # 0=OFF, 1=REPLAY, 2=LIVE, 3=PAUSE
+        is_in_pit = g.isInPit == 1
+        norm_pos = max(0.0, min(1.0, float(g.normalizedCarPosition)))
+        track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
+        lap_distance = norm_pos * track_length
+
+        # Extract player 3D coordinates (X, Y, Z) using playerCarID
+        car_idx = g.playerCarID if 0 <= g.playerCarID < 60 else 0
+        coord_x = float(g.carCoordinates[car_idx][0])
+        coord_y = float(g.carCoordinates[car_idx][1])
+        coord_z = float(g.carCoordinates[car_idx][2])
+
+        gear = convert_acc_gear(int(p.gear))
+        steer_deg = float(p.steerAngle) * (180.0 / math.pi)
+        # ACC steerAngle is normalized or radians depending on car; if within [-1, 1] scale to ~450deg,
+        # otherwise convert radians. In ACC shared memory steerAngle is normalized [-1, 1] representing lock.
+        # Standard GT3 steering lock is ~480 deg (240 deg each side) or ~360-540 deg.
+        if abs(p.steerAngle) <= 1.05:
+            steer_deg = float(p.steerAngle) * 270.0
+
+        # Tyre pressures FL/FR/RL/RR — ACC wheelPressure is in PSI
+        tyre_pressure = [round(float(p.wheelPressure[i]), 2) for i in range(4)]
+        # Tyre temperature: try every available field, use the first that has non-zero values.
+        # In ACC: tyreCoreTemperature and tyreTemp tend to be populated; tyreTempI/M/O may be zero.
+        def _best_tyre_temp() -> list:
+            for field in ('tyreCoreTemperature', 'tyreTemp', 'tyreTempM', 'tyreTempI', 'tyreTempO'):
+                vals = [round(float(getattr(p, field)[i]), 1) for i in range(4)]
+                if any(v > 0 for v in vals):
+                    return vals
+            return [0.0, 0.0, 0.0, 0.0]
+        tyre_temp = _best_tyre_temp()
+        # Inner / Middle / Outer tyre temps (when populated by ACC)
+        tyre_temp_imo = [
+            [
+                round(float(p.tyreTempI[i]), 1),
+                round(float(p.tyreTempM[i]), 1),
+                round(float(p.tyreTempO[i]), 1),
+            ]
+            for i in range(4)
+        ]
+        # Current fuel level (L)
+        fuel_level = round(float(p.fuel), 3)
+
+        live_point = {
+            "dist": round(lap_distance, 3),
+            "normPos": round(norm_pos, 6),
+            "timeMs": int(g.iCurrentTime),
+            "speed": round(float(p.speedKmh), 2),
+            "gas": round(float(p.gas) * 100.0, 2),
+            "brake": round(float(p.brake) * 100.0, 2),
+            "steer": round(steer_deg, 2),
+            "gear": gear,
+            "rpm": int(p.rpms),
+            "latG": round(float(p.accG[0]), 3),
+            "longG": round(float(p.accG[2]), 3),
+            "abs": 1 if (p.abs > 0.0 or p.absInAction > 0) else 0,
+            "tc": 1 if (p.tc > 0.0 or p.tcinAction > 0) else 0,
+            "x": round(coord_x, 3),
+            "z": round(coord_z, 3),
+            # --- new fields ---
+            "tyrePressure": tyre_pressure,   # [FL, FR, RL, RR] PSI
+            "tyreTemp": tyre_temp,           # [FL, FR, RL, RR] °C (surface avg)
+            "tyreTempIMO": tyre_temp_imo,    # [[I,M,O], ...] °C per wheel
+            "tyreWear": [round(float(p.tyreWear[i]), 2) for i in range(4)],
+            "fuel": fuel_level,              # litres remaining
+        }
+
+        active_game = self._detect_active_game(getattr(s, "smVersion", ""))
+        completed_lap: Optional[Dict[str, Any]] = None
+
+        if status == 2 and not is_in_pit:
+            # Finalize pit stop timing if we just exited pit lane
+            if self._pit_lane_enter_ts is not None:
+                now_ts = time.time()
+                if self._pit_service_start_ts is not None:
+                    self._pit_service_accum_ms += int((now_ts - self._pit_service_start_ts) * 1000.0)
+                    self._pit_service_start_ts = None
+                pit_lane_ms = int((now_ts - self._pit_lane_enter_ts) * 1000.0)
+                if pit_lane_ms >= 2000:
+                    pt = self._pit_box_point or {
+                        "dist": round(lap_distance, 2),
+                        "x": round(coord_x, 3),
+                        "z": round(coord_z, 3),
+                    }
+                    self._pending_pit_stop = {
+                        "pitLaneMs": pit_lane_ms,
+                        "serviceMs": self._pit_service_accum_ms,
+                        "dist": pt["dist"],
+                        "x": pt["x"],
+                        "z": pt["z"],
+                    }
+                self._pit_lane_enter_ts = None
+                self._pit_service_accum_ms = 0
+                self._pit_box_point = None
+
+            # Detect new session / restart (completedLaps dropped): always start fresh & valid
+            current_laps = int(g.completedLaps)
+            if self._last_completed_laps is not None and current_laps < self._last_completed_laps:
+                self.reset_current_lap()
+                self._last_saved_lap_num = -1
+                self._lap_started_cleanly = False
+
+            # Track sector transitions
+            if g.currentSectorIndex != self._last_sector_index:
+                if self._last_sector_index in (0, 1, 2) and g.lastSectorTime > 0:
+                    self._sector_times_ms[self._last_sector_index] = int(g.lastSectorTime)
+                self._last_sector_index = int(g.currentSectorIndex)
+
+            # Game-specific live invalidation (never invalidate before car is actually moving on track)
+            if active_game == "AC":
+                # Assetto Corsa 1 does not populate g.isValidLap (always 0); use numberOfTyresOut instead
+                sim_invalid = int(getattr(p, "numberOfTyresOut", 0)) >= 3 and float(p.speedKmh) > 15.0
+            else:
+                sim_invalid = (g.isValidLap == 0) and (int(g.iCurrentTime) > 1500 or float(p.speedKmh) > 25.0)
+
+            if sim_invalid:
+                if self._lap_is_valid and self._invalid_point is None:
+                    self._invalid_point = {
+                        "dist": round(lap_distance, 2),
+                        "x": round(coord_x, 3),
+                        "z": round(coord_z, 3),
+                    }
+                self._lap_is_valid = False
+
+            if self._lap_cross_cooldown > 0:
+                self._lap_cross_cooldown -= 1
+
+            # Detect lap crossing — primary: completedLaps counter increment (only near S/F on native-normPos sims)
+            # Fallback: normPos wrap (only if completedLaps not updating, e.g. some ACC versions or iRacing out-lap)
+            lap_crossed = False
+            near_sf = (norm_pos < 0.12 or norm_pos > 0.88) or active_game in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6")
+            if self._lap_cross_cooldown == 0:
+                if self._last_completed_laps is not None and current_laps > self._last_completed_laps and near_sf:
+                    lap_crossed = True
+                elif (
+                    self._last_completed_laps is not None
+                    and current_laps == self._last_completed_laps
+                    and self._last_norm_pos is not None
+                    and self._last_norm_pos > 0.95
+                    and norm_pos < 0.05
+                ):
+                    # Only use normPos fallback if completedLaps didn't change
+                    lap_crossed = True
+
+            if lap_crossed:
+                # Guard against 1-3 tick desync between completedLaps and normPos wrap (30 ticks = ~0.3s)
+                self._lap_cross_cooldown = 30
+                # Finalize S3 if available
+                if g.lastSectorTime > 0 and self._sector_times_ms[2] == 0:
+                    self._sector_times_ms[2] = int(g.lastSectorTime)
+
+                last_pt_time = self._points[-1]["timeMs"] if self._points else 0
+                if active_game in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6"):
+                    # No native lap-distance channel: distance is integrated from telemetry
+                    first_dist = self._points[0]["dist"] if self._points else 0
+                    last_dist = self._points[-1]["dist"] if self._points else 0
+                    covered_track = (last_dist - first_dist) >= 300.0
+                else:
+                    # Require full circuit coverage (from near S/F start to near S/F finish)
+                    valid_dists = [
+                        pt["dist"] for pt in self._points
+                        if 0.0 <= pt["dist"] <= track_length * 1.05
+                    ]
+                    if valid_dists:
+                        min_d = min(valid_dists)
+                        max_d = max(valid_dists)
+                        covered_track = (
+                            min_d <= track_length * 0.08
+                            and max_d >= track_length * 0.92
+                            and (max_d - min_d) >= max(200.0, track_length * 0.88)
+                        )
+                    else:
+                        covered_track = False
+                valid_time = (10000 < g.iLastTime < 3_600_000) or (10000 < last_pt_time < 3_600_000)
+                if self._lap_started_cleanly and len(self._points) >= 120 and covered_track and valid_time:
+                    completed_lap = self._build_and_save_lap(snap)
+                    self._last_saved_lap_num = current_laps
+
+                # Start new lap cleanly
+                self.reset_current_lap()
+                self._lap_started_cleanly = True
+                self._lap_air_temp = float(p.airTemp)
+                self._lap_road_temp = float(p.roadTemp)
+                self._lap_tyre_compound = _clean_str(g.tyreCompound) or "dry_compound"
+                self._fuel_at_lap_start = round(float(p.fuel), 3)
+
+            # If we just entered track mid-lap, wait for next start/finish crossing
+            if self._last_norm_pos is None and norm_pos < 0.05:
+                self._lap_started_cleanly = True
+
+            # Detect teleport / Freeroam -> Race transition ONLY mid-lap (never near Start/Finish where iCurrentTime
+            # resets 1 tick before completedLaps increments in ACC/AC/LMU/iRacing!)
+            if self._points and 0.08 < norm_pos < 0.92:
+                prev_pt = self._points[-1]
+                jump_dist = math.hypot(coord_x - prev_pt["x"], coord_z - prev_pt["z"])
+                freeroam_to_race = (
+                    prev_pt["timeMs"] == 0
+                    and int(g.iCurrentTime) > 0
+                    and active_game in ("Forza", "FH4", "FH5", "FH6", "FH5/6")
+                )
+                if jump_dist > 150.0 or freeroam_to_race:
+                    self.reset_current_lap()
+                    self._lap_started_cleanly = True
+                    self._lap_air_temp = float(p.airTemp)
+                    self._lap_road_temp = float(p.roadTemp)
+                    self._fuel_at_lap_start = round(float(p.fuel), 3)
+
+            # Avoid appending a stale end-of-previous-lap point (>85%) as the first point of a brand-new lap
+            # (happens in iRacing when LapCompleted increments 1 tick before LapDistPct wraps to 0.0)
+            if not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly):
+                self._points.append(live_point)
+            self._last_completed_laps = int(g.completedLaps)
+            self._last_norm_pos = norm_pos
+        else:
+            # Track pit lane & stationary maintenance duration while in pit
+            if is_in_pit and status == 2:
+                now_ts = time.time()
+                if self._pit_lane_enter_ts is None:
+                    self._pit_lane_enter_ts = now_ts
+                    self._pit_service_accum_ms = 0
+                    self._pit_service_start_ts = None
+                    self._pit_box_point = {
+                        "dist": round(lap_distance, 2),
+                        "x": round(coord_x, 3),
+                        "z": round(coord_z, 3),
+                    }
+                if float(p.speedKmh) < 2.0:
+                    if self._pit_service_start_ts is None:
+                        self._pit_service_start_ts = now_ts
+                        self._pit_box_point = {
+                            "dist": round(lap_distance, 2),
+                            "x": round(coord_x, 3),
+                            "z": round(coord_z, 3),
+                        }
+                else:
+                    if self._pit_service_start_ts is not None:
+                        self._pit_service_accum_ms += int((now_ts - self._pit_service_start_ts) * 1000.0)
+                        self._pit_service_start_ts = None
+
+            # status == 3 is PAUSE: preserve current lap points & state so unpausing resumes seamlessly!
+            # Only reset when entering pit lane or leaving live session (OFF=0 / REPLAY=1).
+            if is_in_pit or status in (0, 1):
+                self._lap_started_cleanly = False
+                self.reset_current_lap()
+
+        return {
+            "live": {
+                "game": active_game,
+                "sessionType": map_session_type(getattr(g, "session", -1)),
+                "status": status,
+                "isInPit": is_in_pit,
+                "track": _clean_str(s.track),
+                "car": _clean_str(s.carModel),
+                "maxRpm": int(getattr(s, "maxRpm", 0) or 0),
+                "trackLength": round(track_length, 2),
+                "lap": int(g.completedLaps) + 1,
+                "currentTimeMs": int(g.iCurrentTime),
+                "isValidLap": self._lap_is_valid,
+                "airTemp": round(float(p.airTemp), 1),
+                "roadTemp": round(float(p.roadTemp), 1),
+                "point": live_point,
+            },
+            "completed_lap": completed_lap,
+        }
+
+    def _build_and_save_lap(self, snap: ACCSnapshot) -> Dict[str, Any]:
+        g = snap.graphics
+        s = snap.static
+
+        track = _clean_str(s.track) or "unknown_track"
+        car = _clean_str(s.carModel) or "unknown_car"
+        last_pt_time = int(self._points[-1]["timeMs"]) if self._points else 0
+        lap_time_ms = int(g.iLastTime) if 5000 < int(g.iLastTime) < 3_600_000 else last_pt_time
+        track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
+
+        # Ensure sector times sum consistently
+        s1, s2, s3 = self._sector_times_ms
+        if s1 > 0 and s2 > 0 and s3 <= 0:
+            s3 = max(0, lap_time_ms - s1 - s2)
+        elif s1 == 0 or s2 == 0 or s3 == 0:
+            s1 = int(lap_time_ms * 0.33)
+            s2 = int(lap_time_ms * 0.34)
+            s3 = lap_time_ms - s1 - s2
+
+        # Keep exact chronological trajectory (strip only S/F wrap-around boundary glitches)
+        cleaned_points: List[Dict[str, Any]] = []
+        for pt in self._points:
+            cur_d = pt["dist"]
+            if not cleaned_points:
+                # Never start the lap with a stale end-of-previous-lap point (>85% of track),
+                # otherwise the wrap-around guard below would drop the entire first 15% of the lap!
+                if cur_d > track_length * 0.85:
+                    continue
+            else:
+                prev_d = cleaned_points[-1]["dist"]
+                # Ignore wrap-around jump back to start line at the very end of the lap
+                if prev_d > track_length * 0.85 and cur_d < track_length * 0.15:
+                    continue
+                # Ignore stale end-of-previous-lap point at the very start of the lap
+                if len(cleaned_points) < 10 and cur_d > track_length * 0.85:
+                    continue
+            cleaned_points.append(pt)
+        sorted_points = cleaned_points if len(cleaned_points) >= 10 else self._points
+
+        # Compute exact real track length from recorded (x, z) trajectory for games without native spline length
+        # (GT7, Forza Motorsport, Forza Horizon 4/5/6) or whenever track_length fell back to 5000m
+        game_name = self._detect_active_game(getattr(s, "smVersion", ""))
+        if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") or abs(track_length - 5000.0) < 0.01:
+            path_len = 0.0
+            for idx_p in range(1, len(sorted_points)):
+                dx = sorted_points[idx_p]["x"] - sorted_points[idx_p - 1]["x"]
+                dz = sorted_points[idx_p]["z"] - sorted_points[idx_p - 1]["z"]
+                seg = math.hypot(dx, dz)
+                if seg < 100.0:  # ignore any single-tick glitch
+                    path_len += seg
+            if path_len > 200.0:
+                track_length = path_len
+                # Rescale point dist values to match real path length cleanly
+                cum = 0.0
+                sorted_points[0]["dist"] = 0.0
+                for idx_p in range(1, len(sorted_points)):
+                    dx = sorted_points[idx_p]["x"] - sorted_points[idx_p - 1]["x"]
+                    dz = sorted_points[idx_p]["z"] - sorted_points[idx_p - 1]["z"]
+                    seg = math.hypot(dx, dz)
+                    if seg < 100.0:
+                        cum += seg
+                    sorted_points[idx_p]["dist"] = round(cum, 3)
+
+        # Detect input device (Volante / Controle / Teclado) from pedal & steering smoothness
+        input_device = "Volante"
+        if len(sorted_points) >= 30:
+            active_pedals = [pt["gas"] for pt in sorted_points if pt["gas"] > 1.0] + [
+                pt["brake"] for pt in sorted_points if pt["brake"] > 1.0
+            ]
+            binary_pedals = sum(1 for v in active_pedals if v < 4.0 or v > 96.0)
+            binary_ratio = (binary_pedals / len(active_pedals)) if active_pedals else 0.0
+            steers = [pt["steer"] for pt in sorted_points]
+            distinct_steers = len({round(s, 1) for s in steers if abs(s) > 0.5})
+            if binary_ratio > 0.92 and distinct_steers < 40:
+                input_device = "Teclado"
+            elif distinct_steers < 65 or (binary_ratio > 0.80 and distinct_steers < 90):
+                input_device = "Controle"
+            else:
+                input_device = "Volante"
+
+        lap_data = {
+            "id": str(uuid.uuid4()),
+            "game": self._detect_active_game(getattr(s, "smVersion", "")),
+            "sessionType": map_session_type(getattr(g, "session", -1)) or None,
+            "inputDevice": input_device,
+            "lapNumber": int(g.completedLaps),
+            "track": track,
+            "car": car,
+            "trackLength": round(track_length, 2),
+            "lapTimeMs": lap_time_ms,
+            "sectorsMs": [s1, s2, s3],
+            "isValidLap": self._lap_is_valid,
+            "invalidPoint": self._invalid_point,
+            "pitStop": self._pending_pit_stop,
+            "airTemp": round(self._lap_air_temp or float(snap.physics.airTemp), 1),
+            "roadTemp": round(self._lap_road_temp or float(snap.physics.roadTemp), 1),
+            "tyreCompound": self._lap_tyre_compound or "dry_compound",
+            "recordedAt": datetime.now(timezone.utc).isoformat(),
+            # Fuel summary: fuel at the S/F line start and end of this lap
+            "fuelStart": self._fuel_at_lap_start,
+            "fuelEnd": round(float(snap.physics.fuel), 3),
+            "fuelUsed": round(max(0.0, self._fuel_at_lap_start - float(snap.physics.fuel)), 3),
+            "fuelXLap": round(float(snap.graphics.fuelXLap), 3),
+            "tyreWear": [round(float(snap.physics.tyreWear[i]), 2) for i in range(4)],
+            "points": sorted_points,
+        }
+
+        filename = (
+            f"ACC_{_sanitize_filename(track)}_{_sanitize_filename(car)}_"
+            f"{_format_lap_time_filename(lap_time_ms)}.json"
+        )
+        filepath = self.laps_dir / filename
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(lap_data, f)
+
+        print(
+            f"[LAP SAVED] {track} | {car} | {lap_time_ms / 1000:.3f}s | "
+            f"Valid={self._lap_is_valid} | Points={len(sorted_points)} -> {filepath.name}"
+        )
+        self._pending_pit_stop = None
+        return lap_data
