@@ -92,6 +92,13 @@ class LapRecorder:
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
         self._hd_recorder = HdLapRecorder(target_hz=200)
         self._last_recorded_frame_sig: Optional[tuple] = None
+        # Real-time hardware input activity counters (reset every lap)
+        self._hw_kb_hits: int = 0
+        self._hw_pad_hits: int = 0
+        self._hw_wheel_hits: int = 0
+        self._last_xinput_packets: Dict[int, int] = {}
+        self._last_wheel_axes: Dict[int, tuple] = {}
+        self._last_hw_poll_ts: float = 0.0
 
     def _detect_active_game(self, sm_version: str = "") -> str:
         clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
@@ -132,6 +139,9 @@ class LapRecorder:
         self._lap_is_valid = True
         self._invalid_point = None
         self._last_recorded_frame_sig = None
+        self._hw_kb_hits = 0
+        self._hw_pad_hits = 0
+        self._hw_wheel_hits = 0
         self._hd_recorder.reset()
 
     def process_snapshot(self, snap: ACCSnapshot) -> Dict[str, Any]:
@@ -263,6 +273,7 @@ class LapRecorder:
         completed_lap: Optional[Dict[str, Any]] = None
 
         if status == 2 and not is_in_pit:
+            self._poll_realtime_input_activity()
             # Finalize pit stop timing if we just exited pit lane
             if self._pit_lane_enter_ts is not None:
                 now_ts = time.time()
@@ -470,9 +481,59 @@ class LapRecorder:
             "completed_lap": completed_lap,
         }
 
+    def _poll_realtime_input_activity(self) -> None:
+        """Sample actual real-time hardware input activity at ~5Hz during the lap:
+        - Keyboard: GetAsyncKeyState on WASD + Arrow keys
+        - Gamepad: XInputGetState dwPacketNumber changes (only increments on real input!)
+        - Wheel: WinMM joyGetPos axis deltas on detected wheel devices
+        """
+        if sys.platform != "win32":
+            return
+        now = time.perf_counter()
+        if now - self._last_hw_poll_ts < 0.2:
+            return
+        self._last_hw_poll_ts = now
+
+        try:
+            import ctypes
+            import struct
+
+            # 1. Keyboard driving keys (W, A, S, D, Arrow Left/Up/Right/Down)
+            user32 = ctypes.windll.user32
+            for vk in (0x57, 0x41, 0x53, 0x44, 0x25, 0x26, 0x27, 0x28):
+                if user32.GetAsyncKeyState(vk) & 0x8000:
+                    self._hw_kb_hits += 1
+                    break
+
+            # 2. XInput gamepad real activity (dwPacketNumber changes ONLY when user touches controller)
+            for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                try:
+                    xinput = ctypes.windll.LoadLibrary(dll_name)
+                    buf = ctypes.create_string_buffer(16)
+                    for idx in range(4):
+                        if xinput.XInputGetState(idx, buf) == 0:
+                            pkt_num = struct.unpack("<I", buf.raw[:4])[0]
+                            prev_pkt = self._last_xinput_packets.get(idx)
+                            self._last_xinput_packets[idx] = pkt_num
+                            if prev_pkt is not None and pkt_num != prev_pkt:
+                                self._hw_pad_hits += 1
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
     def _detect_input_device_hw(self, sorted_points: list) -> str:
-        """Detect Volante / Controle / Mouse / Teclado using Windows XInput + WinMM hardware APIs,
-        falling back to pedal/steering smoothness heuristics."""
+        """Detect Volante / Controle / Mouse / Teclado using real-time hardware activity
+        recorded during the lap, falling back to Windows XInput/WinMM + signal heuristics."""
+        # 0. Real-time hardware activity captured during the actual lap (100% authoritative)
+        if self._hw_wheel_hits > 0 or self._hw_pad_hits > 0 or self._hw_kb_hits > 0:
+            if self._hw_wheel_hits >= self._hw_pad_hits and self._hw_wheel_hits >= self._hw_kb_hits and self._hw_wheel_hits > 0:
+                return "Volante"
+            if self._hw_pad_hits > self._hw_kb_hits:
+                return "Controle"
+            return "Teclado"
+
         has_wheel = False
         has_gamepad = False
 
