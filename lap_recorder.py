@@ -465,6 +465,7 @@ class LapRecorder:
             "live": {
                 "game": active_game,
                 "sessionType": map_session_type(getattr(g, "session", -1)),
+                "inputDevice": self._current_realtime_input_device(),
                 "status": status,
                 "isInPit": is_in_pit,
                 "track": _clean_str(s.track),
@@ -480,6 +481,16 @@ class LapRecorder:
             },
             "completed_lap": completed_lap,
         }
+
+    def _current_realtime_input_device(self) -> Optional[str]:
+        """Return the active input device detected in real time during the current lap."""
+        if self._hw_wheel_hits > 0 or self._hw_pad_hits > 0 or self._hw_kb_hits > 0:
+            if self._hw_wheel_hits >= self._hw_pad_hits and self._hw_wheel_hits >= self._hw_kb_hits and self._hw_wheel_hits > 0:
+                return "Volante"
+            if self._hw_pad_hits > self._hw_kb_hits:
+                return "Controle"
+            return "Teclado"
+        return None
 
     def _poll_realtime_input_activity(self) -> None:
         """Sample actual real-time hardware input activity at ~5Hz during the lap:
