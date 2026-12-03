@@ -544,13 +544,8 @@ class LapRecorder:
             except Exception:
                 pass
 
-        # Hardware-first decision
-        if has_wheel and not has_gamepad:
-            return "Volante"
-        if has_gamepad and not has_wheel:
-            return "Controle"
-
-        # Telemetry smoothness fallback (used when both wheel+gamepad are plugged in, or neither is)
+        # Analyze actual lap pedal/steering signal first so Keyboard is ALWAYS detected
+        # even if a controller or wheel happens to remain plugged into USB
         binary_ratio = 0.0
         distinct_steers = 0
         if len(sorted_points) >= 30:
@@ -561,6 +556,16 @@ class LapRecorder:
             binary_ratio = (binary_pedals / len(active_pedals)) if active_pedals else 0.0
             steers = [pt["steer"] for pt in sorted_points]
             distinct_steers = len({round(s, 1) for s in steers if abs(s) > 0.5})
+
+            # Pure digital 0%/100% pedals + low distinct steering angles = Keyboard
+            if binary_ratio >= 0.90 and distinct_steers < 40:
+                return "Teclado"
+
+        # Hardware-first decision for analog inputs
+        if has_wheel and not has_gamepad:
+            return "Volante"
+        if has_gamepad and not has_wheel:
+            return "Controle"
 
         if has_wheel and has_gamepad:
             return "Controle" if (distinct_steers < 120 or binary_ratio > 0.78) else "Volante"
