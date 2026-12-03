@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from acc_reader import ACCSnapshot
+from hd_recorder import HdLapRecorder
 
 
 def _clean_str(val: str) -> str:
@@ -88,14 +89,20 @@ class LapRecorder:
         self._pit_service_accum_ms: int = 0
         self._pit_box_point: Optional[Dict[str, float]] = None
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
+        self._hd_recorder = HdLapRecorder(target_hz=200)
+        self._last_recorded_frame_sig: Optional[tuple] = None
 
     def _detect_active_game(self, sm_version: str = "") -> str:
-        if sm_version in (
+        clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
+        if clean_ver in (
             "GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6",
             "F1", "F1 23", "F1 24", "F1 25", "F1 26",
             "RaceRoom", "iRacing", "LMU", "AMS2",
         ):
-            return sm_version
+            return clean_ver
+
+        # If we reached here, the snapshot came from Local\acpmf_physics (Assetto Corsa / ACC ONLY).
+        # Never confuse with background services like iRacingService64.exe!
         now = time.time()
         if now - self._last_game_check < 3.0:
             return self._cached_game
@@ -108,12 +115,8 @@ class LapRecorder:
                 text=True,
             )
             low = out.lower()
-            if "ams2" in low or "automobilista" in low:
-                self._cached_game = "AMS2"
-            elif "iracingsim" in low or "iracing" in low:
-                self._cached_game = "iRacing"
-            elif "lemansultimate" in low or "le mans ultimate" in low:
-                self._cached_game = "LMU"
+            if "ac2-win64-shipping.exe" in low:
+                self._cached_game = "ACC"
             elif "acs.exe" in low or "acs_x86.exe" in low:
                 self._cached_game = "AC"
             else:
@@ -127,6 +130,8 @@ class LapRecorder:
         self._sector_times_ms = [0, 0, 0]
         self._lap_is_valid = True
         self._invalid_point = None
+        self._last_recorded_frame_sig = None
+        self._hd_recorder.reset()
 
     def process_snapshot(self, snap: ACCSnapshot) -> Dict[str, Any]:
         """
@@ -205,6 +210,53 @@ class LapRecorder:
             "tyreWear": [round(float(p.tyreWear[i]), 2) for i in range(4)],
             "fuel": fuel_level,              # litres remaining
         }
+
+        # --- MoTeC HD Engineering channels (Phase 1, 100% additive) ---
+        try:
+            susp = getattr(p, "suspensionTravel", None)
+            if susp is not None and len(susp) >= 4:
+                live_point["suspTravel"] = [round(float(susp[i]) * 1000.0, 2) for i in range(4)]
+            rh = getattr(p, "rideHeight", None)
+            if rh is not None and len(rh) >= 2:
+                live_point["rideHeight"] = [round(float(rh[i]) * 1000.0, 2) for i in range(2)]
+            pitch_val = getattr(p, "pitch", None)
+            if pitch_val is not None:
+                live_point["pitch"] = round(math.degrees(float(pitch_val)), 3)
+            roll_val = getattr(p, "roll", None)
+            if roll_val is not None:
+                live_point["roll"] = round(math.degrees(float(roll_val)), 3)
+            wslip = getattr(p, "wheelSlip", None)
+            if wslip is not None and len(wslip) >= 4:
+                live_point["wheelSlip"] = [round(float(wslip[i]), 3) for i in range(4)]
+            btemp = getattr(p, "brakeTemp", None)
+            if btemp is not None and len(btemp) >= 4:
+                live_point["brakeTemp"] = [round(float(btemp[i]), 1) for i in range(4)]
+            bbias = getattr(p, "brakeBias", None)
+            if bbias is not None and float(bbias) > 0:
+                live_point["brakeBias"] = round(float(bbias) * 100.0 if float(bbias) <= 1.0 else float(bbias), 2)
+            wload = getattr(p, "wheelLoad", None)
+            if wload is not None and len(wload) >= 4:
+                live_point["suspLoad"] = [round(float(wload[i]), 1) for i in range(4)]
+            wspd = getattr(p, "wheelAngularSpeed", None)
+            if wspd is not None and len(wspd) >= 4:
+                live_point["wheelSpeed"] = [round(abs(float(wspd[i])) * 0.33 * 3.6, 1) for i in range(4)]
+            clutch_val = getattr(p, "clutch", None)
+            if clutch_val is not None:
+                live_point["clutch"] = round(float(clutch_val) * 100.0, 1)
+            live_point["vertG"] = round(float(p.accG[1]), 3)
+            wtemp = getattr(p, "waterTemp", None)
+            if wtemp is not None and float(wtemp) > 0:
+                live_point["waterTemp"] = round(float(wtemp), 1)
+            turbo = getattr(p, "turboBoost", None)
+            if turbo is not None:
+                live_point["turboBoost"] = round(float(turbo), 3)
+            live_point["pitLimiter"] = 1 if int(getattr(p, "pitLimiterOn", 0) or 0) > 0 else 0
+            live_point["drs"] = 1 if int(getattr(p, "drs", 0) or 0) > 0 else 0
+            ers = getattr(p, "kersCharge", None)
+            if ers is not None:
+                live_point["ers"] = round(float(ers) * 100.0, 1)
+        except Exception:
+            pass
 
         active_game = self._detect_active_game(getattr(s, "smVersion", ""))
         completed_lap: Optional[Dict[str, Any]] = None
@@ -348,8 +400,21 @@ class LapRecorder:
 
             # Avoid appending a stale end-of-previous-lap point (>85%) as the first point of a brand-new lap
             # (happens in iRacing when LapCompleted increments 1 tick before LapDistPct wraps to 0.0)
-            if not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly):
+            # Strict frame/tick deduplication (zero duplicated frames regardless of polling Hz)
+            frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 6))
+            is_new_frame = frame_sig != self._last_recorded_frame_sig
+            if is_new_frame and not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly):
+                self._last_recorded_frame_sig = frame_sig
                 self._points.append(live_point)
+                self._hd_recorder.push_sample(
+                    live_point,
+                    {
+                        "game": active_game,
+                        "track": _clean_str(s.track),
+                        "car": _clean_str(s.carModel),
+                        "lapNumber": int(g.completedLaps) + 1,
+                    },
+                )
             self._last_completed_laps = int(g.completedLaps)
             self._last_norm_pos = norm_pos
         else:
@@ -523,5 +588,12 @@ class LapRecorder:
             f"[LAP SAVED] {track} | {car} | {lap_time_ms / 1000:.3f}s | "
             f"Valid={self._lap_is_valid} | Points={len(sorted_points)} -> {filepath.name}"
         )
+        hd_packet = self._hd_recorder.finalize_lap(lap_data["id"], lap_time_ms)
+        if hd_packet is not None:
+            lap_data["hdPacket"] = hd_packet
+            lap_data["hdSampleRateHz"] = hd_packet["sampleRateHz"]
+            lap_data["hdChannels"] = hd_packet["channels"]
+            lap_data["hdSizeBytes"] = hd_packet["sizeBytes"]
+
         self._pending_pit_stop = None
         return lap_data

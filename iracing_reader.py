@@ -344,6 +344,16 @@ class iRacingSharedMemoryReader:
             physics.tyreWear[2] = self._get_var(buf, "LRwearM", 1.0)
             physics.tyreWear[3] = self._get_var(buf, "RRwearM", 1.0)
 
+            # MoTeC HD Engineering channels (iRacing Shared Memory)
+            physics.suspensionTravel[0] = self._get_var(buf, "LFshockDefl", 0.0)
+            physics.suspensionTravel[1] = self._get_var(buf, "RFshockDefl", 0.0)
+            physics.suspensionTravel[2] = self._get_var(buf, "LRshockDefl", 0.0)
+            physics.suspensionTravel[3] = self._get_var(buf, "RRshockDefl", 0.0)
+            physics.rideHeight[0] = self._get_var(buf, "LFrideHeight", 0.0)
+            physics.rideHeight[1] = self._get_var(buf, "LRrideHeight", 0.0)
+            physics.pitch = self._get_var(buf, "Pitch", 0.0)
+            physics.roll = self._get_var(buf, "Roll", 0.0)
+
             # Graphics / Session / Lap state
             on_track = self._get_var(buf, "IsOnTrack", 0.0) > 0.5
             in_pit = self._get_var(buf, "OnPitRoad", 0.0) > 0.5

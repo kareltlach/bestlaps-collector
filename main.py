@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import time
 from typing import Any, Set
 
 import websockets
@@ -28,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.7.4"
+COLLECTOR_VERSION = "2.8.2"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -291,20 +292,66 @@ async def broadcast(message: dict) -> None:
     await asyncio.gather(*(client.send(payload) for client in list(CLIENTS)), return_exceptions=True)
 
 
+SIM_POLL_HZ_PROFILES: dict[str, int] = {
+    "AMS2": 400,
+    "AC": 333,
+    "ACC": 200,
+    "LMU": 200,
+    "RaceRoom": 200,
+    "iRacing": 120,   # Polls at 120Hz synced to SessionTick (60Hz native, zero missed ticks)
+    "GT7": 240,       # Non-blocking UDP drain (60-120Hz native)
+    "F1": 240,
+    "F1 23": 240,
+    "F1 24": 240,
+    "F1 25": 240,
+    "F1 26": 240,
+    "Forza": 240,
+    "FH4": 240,
+    "FH5": 240,
+    "FH6": 240,
+    "FH5/6": 240,
+}
+
+
+def _enable_win_high_res_timer() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+        return True
+    except Exception:
+        return False
+
+
+def _disable_win_high_res_timer() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeEndPeriod(1)
+    except Exception:
+        pass
+
+
 async def telemetry_loop() -> None:
     global ACC_CONNECTED, ACC_IN_TRACK, ACTIVE_GAME
     reader = ACCSharedMemoryReader()
     recorder = LapRecorder()
     was_connected = False
-    tick_interval = 1.0 / POLL_HZ
+    current_poll_hz = POLL_HZ
+    tick_interval = 1.0 / current_poll_hz
     status_counter = 0
+    last_broadcast_ts = 0.0
+    high_res_enabled = _enable_win_high_res_timer()
 
-    print(f"[ACC COLLECTOR] Listening for Assetto Corsa Competizione Shared Memory...")
-    print(f"[ACC COLLECTOR] WebSocket server running on ws://localhost:{WS_PORT}")
+    print(f"[BESTLAPS COLLECTOR v{COLLECTOR_VERSION}] High-Res Timer={high_res_enabled} · Auto-Detect Polling Ready")
+    print(f"[BESTLAPS COLLECTOR] WebSocket server running on ws://localhost:{WS_PORT}")
 
     last_recording_sent = RECORDING_ENABLED
-    while True:
-        loop_start = asyncio.get_event_loop().time()
+    try:
+      while True:
+        loop_start = time.perf_counter()
         if RECORDING_ENABLED != last_recording_sent:
             last_recording_sent = RECORDING_ENABLED
             await broadcast(
@@ -331,7 +378,7 @@ async def telemetry_loop() -> None:
                     {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED}
                 )
             status_counter += 1
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(0.25)
             continue
 
         ACC_CONNECTED = True
@@ -344,8 +391,17 @@ async def telemetry_loop() -> None:
         ACC_IN_TRACK = live["status"] == 2 and not live["isInPit"]
         ACTIVE_GAME = str(live.get("game") or "")
 
-        # Broadcast live telemetry at ~20Hz (every 5 ticks at 100Hz) to keep browser UI buttery smooth & zero GPU impact
-        if status_counter % 5 == 0:
+        # Dynamic per-simulator maximum polling rate (auto-detect)
+        target_hz = SIM_POLL_HZ_PROFILES.get(ACTIVE_GAME, 200)
+        if target_hz != current_poll_hz:
+            current_poll_hz = target_hz
+            tick_interval = 1.0 / current_poll_hz
+            print(f"[POLLING] {ACTIVE_GAME or 'SIM'} -> {current_poll_hz} Hz ({tick_interval * 1000:.2f}ms)")
+
+        # Broadcast live telemetry at fixed ~20Hz (50ms) regardless of 200-400Hz internal capture
+        now_perf = time.perf_counter()
+        if now_perf - last_broadcast_ts >= 0.05:
+            last_broadcast_ts = now_perf
             await broadcast(
                 {
                     "type": "live",
@@ -367,8 +423,15 @@ async def telemetry_loop() -> None:
             )
 
         status_counter += 1
-        elapsed = asyncio.get_event_loop().time() - loop_start
-        await asyncio.sleep(max(0.0, tick_interval - elapsed))
+        elapsed = time.perf_counter() - loop_start
+        sleep_time = tick_interval - elapsed
+        if sleep_time > 0.0005:
+            await asyncio.sleep(sleep_time)
+        else:
+            await asyncio.sleep(0)
+    finally:
+        if high_res_enabled:
+            _disable_win_high_res_timer()
 
 
 MAIN_LOOP: asyncio.AbstractEventLoop | None = None
@@ -377,14 +440,38 @@ MAIN_LOOP: asyncio.AbstractEventLoop | None = None
 async def main() -> None:
     global MAIN_LOOP
     MAIN_LOOP = asyncio.get_running_loop()
-    try:
-        async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
-            await telemetry_loop()
-    except OSError as exc:
-        if getattr(exc, "errno", None) in (10048, 98):
-            print(f"[BESTLAPS] Porta {WS_PORT} já está em uso por outra instância do coletor.")
+    for attempt in range(2):
+        try:
+            async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+                await telemetry_loop()
             return
-        raise
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (10048, 98):
+                if attempt == 0 and sys.platform == "win32":
+                    print(f"[BESTLAPS] Porta {WS_PORT} em uso — encerrando instância anterior do coletor...")
+                    try:
+                        import subprocess as _sp
+                        my_pid = os.getpid()
+                        ppid = os.getppid()
+                        _sp.run(
+                            [
+                                "powershell",
+                                "-NoProfile",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-Command",
+                                f"Get-Process -Name BestLapCollector -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {my_pid} -and $_.Id -ne {ppid} }} | Stop-Process -Force -ErrorAction SilentlyContinue",
+                            ],
+                            timeout=4,
+                            creationflags=0x08000000,
+                        )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.6)
+                    continue
+                print(f"[BESTLAPS] Porta {WS_PORT} já está em uso por outra instância do coletor.")
+                return
+            raise
 
 
 def resource_path(relative_path: str) -> str:
@@ -570,6 +657,7 @@ def run_gui() -> None:
         "Desativar Coletor": "Pause Collector",
         "Ativar Coletor": "Resume Collector",
         "● Abrir BESTLAPS ↗": "● Open BESTLAPS ↗",
+        "🌐 Abrir BESTLAPS ↗": "🌐 Open BESTLAPS ↗",
         "PARA QUE SERVE & SEGURANÇA": "PURPOSE & SECURITY",
         "Lê exclusivamente a memória compartilhada de telemetria dos simuladores (velocidade, pedais, pneus, traçado e tempos) e envia localmente ao seu navegador via ws://localhost:8765. Não acessa arquivos pessoais nem senhas.": "Reads exclusively simulator telemetry shared memory (speed, pedals, tyres, racing line and lap times) and streams locally to your browser via ws://localhost:8765. Never accesses personal files or passwords.",
         "Fechar": "Close",
@@ -793,14 +881,12 @@ def run_gui() -> None:
     splash_cols.columnconfigure(1, weight=1, uniform="splash_col")
     splash_cols.rowconfigure(0, weight=1)
 
-    # Left column: Big BESTLAPS Logo + Feature Highlights (Landing Page palette)
+    # Left column: Minimalist centered large BESTLAPS Logo
     splash_left = tk.Frame(
         splash_cols,
-        bg="#0E0E11",
+        bg="#0B0B0E",
         highlightbackground=BORDER,
         highlightthickness=1,
-        padx=22,
-        pady=20,
     )
     splash_left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
 
@@ -809,39 +895,17 @@ def run_gui() -> None:
         _sl_path = resource_path("assets/logo-bestlaps-navbar.png")
         if os.path.exists(_sl_path):
             _sl_img = Image.open(_sl_path).convert("RGBA")
-            _target_w = 230
+            _target_w = 290
             _ratio = _target_w / max(1, _sl_img.width)
             _sl_img = _sl_img.resize((_target_w, max(1, int(_sl_img.height * _ratio))), Image.Resampling.LANCZOS)
             splash_logo_ref[0] = ImageTk.PhotoImage(_sl_img)
-            tk.Label(splash_left, image=splash_logo_ref[0], bg="#0E0E11").pack(pady=(12, 8))
+            tk.Label(splash_left, image=splash_logo_ref[0], bg="#0B0B0E", bd=0).place(
+                relx=0.5, rely=0.5, anchor="center"
+            )
     except Exception:
-        tk.Label(splash_left, text="BESTLAPS", font=(UI_FONT, 22, "bold"), fg=RED, bg="#0E0E11").pack(pady=(12, 8))
-
-    splash_hero_var = tk.StringVar(value="TELEMETRIA DE NÍVEL PROFISSIONAL")
-    tk.Label(
-        splash_left,
-        textvariable=splash_hero_var,
-        font=(UI_FONT, 8, "bold"),
-        fg=CYAN,
-        bg="#0E0E11",
-    ).pack(pady=(0, 18))
-
-    feat1_var = tk.StringVar(value="⚡  100–360 Hz · Zero impacto na GPU")
-    feat2_var = tk.StringVar(value="🎮  10 Simuladores (PC, PS5 & Xbox)")
-    feat3_var = tk.StringVar(value="🛡️  100% Local · Privacidade LGPD/GDPR")
-    for fvar in (feat1_var, feat2_var, feat3_var):
-        f_box = tk.Frame(splash_left, bg="#18181B", highlightbackground=BORDER, highlightthickness=1)
-        f_box.pack(fill="x", pady=5)
-        tk.Label(
-            f_box,
-            textvariable=fvar,
-            font=(UI_FONT, 9),
-            fg="#E2E8F0",
-            bg="#18181B",
-            anchor="w",
-            padx=12,
-            pady=8,
-        ).pack(fill="x")
+        tk.Label(splash_left, text="BESTLAPS", font=(UI_FONT, 28, "bold"), fg=RED, bg="#0B0B0E").place(
+            relx=0.5, rely=0.5, anchor="center"
+        )
 
     # Right column: Login CTA + Status
     splash_right = tk.Frame(
@@ -1259,10 +1323,10 @@ def run_gui() -> None:
                 cursor="arrow",
             )
         elif RECORDING_ENABLED:
-            status_var.set("● COLETOR ATIVO")
+            status_var.set(_tr("● COLETOR ATIVO"))
             status_lbl.configure(fg=GREEN)
             btn_toggle.configure(
-                text="Desativar Coletor",
+                text=_tr("Desativar Coletor"),
                 bg=RED,
                 activebackground="#DC2626",
                 fg="#FFFFFF",
@@ -1421,27 +1485,36 @@ def run_gui() -> None:
     tk.Label(
         info_card,
         text=(
-            "Lê exclusivamente a memória compartilhada de telemetria dos simuladores\n"
-            "(velocidade, pedais, pneus, traçado e tempos) e envia localmente ao seu\n"
-            "navegador via ws://localhost:8765. Não acessa arquivos pessoais nem senhas."
+            "Lê exclusivamente a memória compartilhada de telemetria dos simuladores (velocidade, pedais, pneus, traçado e tempos) e envia localmente ao seu navegador via ws://localhost:8765. Não acessa arquivos pessoais nem senhas."
         ),
         font=(UI_FONT, 8),
         fg="#CBD5E1",
         bg=CARD,
         justify="left",
-    ).pack(anchor="w", padx=12, pady=(0, 10))
+        anchor="w",
+        wraplength=max(420, win_w - 84),
+    ).pack(fill="x", anchor="w", padx=12, pady=(0, 10))
 
     def open_privacy_modal() -> None:
+        is_en = current_lang[0] == "en"
         modal = tk.Toplevel(root)
-        modal.title("Segurança & Política de Privacidade (LGPD) — BESTLAPS")
-        modal.geometry("520x460")
+        modal.title(
+            "Security & Privacy Policy (GDPR / LGPD) — BESTLAPS"
+            if is_en
+            else "Segurança & Política de Privacidade (LGPD) — BESTLAPS"
+        )
+        m_w = min(620, screen_w - 40)
+        m_h = min(540, screen_h - 60)
+        m_x = max(0, (screen_w - m_w) // 2)
+        m_y = max(0, (screen_h - m_h) // 2)
+        modal.geometry(f"{m_w}x{m_h}+{m_x}+{m_y}")
         modal.configure(bg=BG)
         modal.transient(root)
         modal.grab_set()
 
         tk.Label(
             modal,
-            text="SEGURANÇA & PRIVACIDADE (LGPD)",
+            text="SECURITY & PRIVACY (GDPR / LGPD)" if is_en else "SEGURANÇA & PRIVACIDADE (LGPD)",
             font=(UI_FONT, 11, "bold"),
             fg=TEXT,
             bg=BG,
@@ -1449,7 +1522,11 @@ def run_gui() -> None:
 
         tk.Label(
             modal,
-            text="Lei Geral de Proteção de Dados — Lei nº 13.709/2018",
+            text=(
+                "General Data Protection Regulation (GDPR) & LGPD — Law 13.709/2018"
+                if is_en
+                else "Lei Geral de Proteção de Dados — Lei nº 13.709/2018"
+            ),
             font=(UI_FONT, 8),
             fg=MUTED,
             bg=BG,
@@ -1475,43 +1552,77 @@ def run_gui() -> None:
         )
         scrollbar.config(command=txt.yview)
 
-        policy_text = (
-            "1. FINALIDADE DO BESTLAPS COLLECTOR\n"
-            "O BESTLAPS Collector é um utilitário local criado exclusivamente para ler dados "
-            "técnicos de telemetria da memória compartilhada (Shared Memory) dos simuladores "
-            "Assetto Corsa (AC), Assetto Corsa Competizione (ACC) e Le Mans Ultimate (LMU) — "
-            "incluindo velocidade, RPM, marchas, pedais, volante, pneus, traçado e tempos de volta — "
-            "e transmiti-los em tempo real para o painel web em https://bestlaps.vercel.app/.\n\n"
-            "2. SEGURANÇA E PROCESSAMENTO LOCAL\n"
-            "• A comunicação ocorre exclusivamente em rede local via WebSocket (ws://localhost:8765).\n"
-            "• O coletor NÃO lê, modifica ou transmite arquivos pessoais, senhas, câmera, microfone, "
-            "capturas de tela ou dados de outros aplicativos.\n"
-            "• Não há execução de código remoto, mineração ou compartilhamento com terceiros.\n"
-            "• Você pode desativar ou encerrar a coleta instantaneamente a qualquer momento.\n\n"
-            "3. DADOS TRATADOS E BASE LEGAL (LGPD — LEI Nº 13.709/2018)\n"
-            "• Dados técnicos de telemetria: armazenados localmente no seu computador e exibidos no "
-            "seu navegador.\n"
-            "• Dados de conta e ranking (quando autenticado no site): nome de piloto, e-mail e voltas "
-            "salvas/compartilhadas no ranking, tratados sob as bases legais de consentimento do titular "
-            "(Art. 7º, I) e execução de serviço solicitado (Art. 7º, V).\n\n"
-            "4. DIREITOS DO TITULAR (ART. 18 DA LGPD)\n"
-            "Você tem direito a, a qualquer momento:\n"
-            "• Confirmar a existência de tratamento e acessar seus dados;\n"
-            "• Corrigir dados incompletos, inexatos ou desatualizados;\n"
-            "• Solicitar anonimização, bloqueio ou eliminação de dados e voltas;\n"
-            "• Solicitar portabilidade dos seus arquivos de telemetria (.json);\n"
-            "• Revogar o consentimento e excluir sua conta ou voltas diretamente pela plataforma.\n\n"
-            "5. CONTATO E TRANSPARÊNCIA\n"
-            "Acesse https://bestlaps.vercel.app/ para gerenciar sua conta, suas voltas e consultar "
-            "informações atualizadas sobre privacidade e segurança."
-        )
+        if is_en:
+            policy_text = (
+                "1. PURPOSE OF BESTLAPS COLLECTOR\n"
+                "BESTLAPS Collector is a local utility designed exclusively to read technical telemetry "
+                "data from supported racing simulators and stream it locally to your browser at "
+                "https://bestlaps.vercel.app/.\n\n"
+                "2. SUPPORTED SIMULATORS & CAPTURE PROTOCOLS\n"
+                "• Assetto Corsa Competizione (ACC) — PC · Shared Memory (200 Hz)\n"
+                "• Assetto Corsa (AC) — PC · Shared Memory (333 Hz)\n"
+                "• Automobilista 2 (AMS2) — PC · Shared Memory (400 Hz)\n"
+                "• Le Mans Ultimate (LMU) — PC · Shared Memory (200 Hz)\n"
+                "• iRacing — PC · Shared Memory synced to SessionTick (60 Hz / 360 Hz physics)\n"
+                "• RaceRoom Racing Experience (R3E) — PC · Shared Memory (200 Hz)\n"
+                "• Gran Turismo 7 (GT7) — PS5 / PS4 · Non-blocking UDP (60 Hz)\n"
+                "• F1 24 & F1 25 (EA/Codemasters) — PC / PS5 / Xbox · Non-blocking UDP (60–120 Hz)\n"
+                "• Forza Motorsport & Forza Horizon 5 / 6 — PC / Xbox · Non-blocking UDP (60 Hz)\n\n"
+                "3. TELEMETRY DATA COLLECTED (UP TO 138 CHANNELS)\n"
+                "• Driving & Controls: Ground speed, throttle, brake, clutch, steering angle, gear, lap distance, "
+                "lap/sector times, world coordinates (X/Z) and valid/off-track flags.\n"
+                "• Engine & Drivetrain: RPM, fuel level & consumption, water temp, turbo boost, ERS/KERS, DRS, pit limiter.\n"
+                "• Tyres & Brakes (FL/FR/RL/RR): Surface & I/M/O temperatures, pressure (PSI), wear, wheel speed, "
+                "wheel slip/lockup, brake disc temperatures and brake bias.\n"
+                "• Suspension & Chassis (FL/FR/RL/RR): Damper travel (mm), damper velocity (mm/s), suspension load (N), "
+                "ride height, aero rake, pitch, roll, lateral/longitudinal/vertical G-forces, ABS & TC.\n\n"
+                "4. SECURITY, LOCAL PROCESSING & PRIVACY (GDPR / LGPD)\n"
+                "• All communication runs strictly on your local network via WebSocket (ws://localhost:8765) "
+                "with strict Origin allowlist protection.\n"
+                "• The collector NEVER reads, modifies or transmits personal files, passwords, webcam, microphone, "
+                "browser history or keystrokes.\n"
+                "• HD telemetry packages (.blap.gz) are compressed locally and only synced to your account when "
+                "you are signed in at https://bestlaps.vercel.app/.\n"
+            )
+        else:
+            policy_text = (
+                "1. FINALIDADE DO BESTLAPS COLLECTOR\n"
+                "O BESTLAPS Collector é um utilitário local criado exclusivamente para ler dados técnicos "
+                "de telemetria dos simuladores de corrida suportados e transmiti-los localmente para o seu "
+                "navegador em https://bestlaps.vercel.app/.\n\n"
+                "2. SIMULADORES SUPORTADOS & TAXAS DE CAPTURA\n"
+                "• Assetto Corsa Competizione (ACC) — PC · Shared Memory (200 Hz)\n"
+                "• Assetto Corsa (AC) — PC · Shared Memory (333 Hz)\n"
+                "• Automobilista 2 (AMS2) — PC · Shared Memory (400 Hz)\n"
+                "• Le Mans Ultimate (LMU) — PC · Shared Memory (200 Hz)\n"
+                "• iRacing — PC · Shared Memory sincronizada ao SessionTick (60 Hz / 360 Hz física)\n"
+                "• RaceRoom Racing Experience (R3E) — PC · Shared Memory (200 Hz)\n"
+                "• Gran Turismo 7 (GT7) — PS5 / PS4 · UDP non-blocking (60 Hz)\n"
+                "• F1 24 e F1 25 (EA/Codemasters) — PC / PS5 / Xbox · UDP non-blocking (60–120 Hz)\n"
+                "• Forza Motorsport e Forza Horizon 5 / 6 — PC / Xbox · UDP non-blocking (60 Hz)\n\n"
+                "3. DADOS DE TELEMETRIA COLETADOS (ATÉ 138 CANAIS)\n"
+                "• Pilotagem & Controles: velocidade, acelerador, freio, embreagem, ângulo do volante, marcha, "
+                "distância, tempos de volta/setores, coordenadas 3D (X/Z) e status de volta válida/off-track.\n"
+                "• Motor & Transmissão: RPM, combustível e consumo, temperatura da água, turbo boost, ERS/KERS, DRS e pit limiter.\n"
+                "• Pneus & Freios (FL/FR/RL/RR): temperatura superficial e I/M/O, pressão (PSI), desgaste, velocidade por roda, "
+                "slip/lockup, temperatura dos discos de freio e brake bias.\n"
+                "• Suspensão & Chassi (FL/FR/RL/RR): curso (mm) e velocidade dos amortecedores (mm/s), carga vertical (N), "
+                "ride height, aero rake, pitch, roll, forças G (lateral/longitudinal/vertical), ABS e TC.\n\n"
+                "4. SEGURANÇA, PROCESSAMENTO LOCAL & PRIVACIDADE (LGPD — Lei nº 13.709/2018)\n"
+                "• A comunicação ocorre exclusivamente em rede local via WebSocket (ws://localhost:8765) "
+                "com proteção anti-hijacking (Origin allowlist).\n"
+                "• O coletor NÃO lê, modifica ou transmite arquivos pessoais, senhas, câmera, microfone, "
+                "histórico de navegação ou teclas digitadas.\n"
+                "• Pacotes HD (.blap.gz) são comprimidos localmente e sincronizados apenas com a sua conta "
+                "autenticada em https://bestlaps.vercel.app/.\n"
+            )
         txt.insert("1.0", policy_text)
         txt.configure(state="disabled")
         txt.pack(fill="both", expand=True)
 
         tk.Button(
             modal,
-            text="Fechar",
+            text="Close" if is_en else "Fechar",
             command=modal.destroy,
             font=(UI_FONT, 9, "bold"),
             fg="#FFFFFF",
@@ -1712,7 +1823,7 @@ def run_gui() -> None:
             sim_txt = f"{detected_proc_game[0]} aberto (no menu)"
         else:
             sim_txt = "Aguardando sim"
-        conn_var.set(f"{sim_txt} • {len(CLIENTS)} aba(s)")
+        conn_var.set(_tr(f"{sim_txt} • {len(CLIENTS)} aba(s)"))
         root.after(250, sync_ui)
 
     # Keep exact horizontal rectangular desktop size (fixed, non-resizable)
