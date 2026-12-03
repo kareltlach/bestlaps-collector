@@ -386,7 +386,12 @@ async def telemetry_loop() -> None:
             print("[ACC] Connected to ACC Shared Memory!")
             was_connected = True
 
-        result = recorder.process_snapshot(snap)
+        try:
+            result = recorder.process_snapshot(snap)
+        except Exception as exc:
+            print(f"[COLLECTOR] Erro ao processar snapshot (recuperando sem desconectar): {exc}")
+            await asyncio.sleep(0.05)
+            continue
         live = result["live"]
         ACC_IN_TRACK = live["status"] == 2 and not live["isInPit"]
         ACTIVE_GAME = str(live.get("game") or "")
@@ -413,7 +418,10 @@ async def telemetry_loop() -> None:
             )
 
         if result["completed_lap"] is not None and RECORDING_ENABLED:
-            await broadcast({"type": "lap", "lap": result["completed_lap"]})
+            try:
+                await broadcast({"type": "lap", "lap": result["completed_lap"]})
+            except Exception as exc:
+                print(f"[COLLECTOR] Erro ao enviar volta completa via WS: {exc}")
 
         if status_counter % 300 == 0 and live["status"] == 2:
             t_sec = live["currentTimeMs"] / 1000.0
@@ -442,7 +450,15 @@ async def main() -> None:
     MAIN_LOOP = asyncio.get_running_loop()
     for attempt in range(2):
         try:
-            async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+            async with websockets.serve(
+                ws_handler,
+                WS_HOST,
+                WS_PORT,
+                max_size=64 * 1024 * 1024,
+                ping_interval=20,
+                ping_timeout=60,
+                close_timeout=10,
+            ):
                 await telemetry_loop()
             return
         except OSError as exc:
