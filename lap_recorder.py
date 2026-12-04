@@ -100,6 +100,7 @@ class LapRecorder:
         self._last_xinput_packets: Dict[int, int] = {}
         self._last_wheel_axes: Dict[int, tuple] = {}
         self._last_hw_poll_ts: float = 0.0
+        self._last_ilast_time: Optional[int] = None
 
     def _detect_active_game(self, sm_version: str = "") -> str:
         clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
@@ -350,6 +351,15 @@ class LapRecorder:
                 ):
                     # Only use normPos fallback if completedLaps didn't change
                     lap_crossed = True
+                elif (
+                    # Universal fallback: the sim published a NEW last-lap time while its lap clock just reset
+                    self._last_ilast_time is not None
+                    and int(g.iLastTime) > 5000
+                    and int(g.iLastTime) != self._last_ilast_time
+                    and int(g.iCurrentTime) < 5000
+                    and len(self._points) >= 60
+                ):
+                    lap_crossed = True
 
             if lap_crossed:
                 # Guard against 1-3 tick desync between completedLaps and normPos wrap (30 ticks = ~0.3s)
@@ -381,10 +391,21 @@ class LapRecorder:
                     else:
                         covered_track = False
                 valid_time = (5000 < g.iLastTime < 3_600_000) or (5000 < last_pt_time < 3_600_000)
-                # Save lap if it started cleanly OR if it covered a full valid lap (e.g. GT7 Time Trial / ACC Hotlap Lap 1)
-                if (self._lap_started_cleanly or covered_track) and len(self._points) >= 60 and covered_track and valid_time:
+                # Laps that started at a real S/F crossing are ALWAYS saved when >= 70% of the circuit was
+                # recorded (never lose a lap to a few dropped ticks); partial out-laps are still rejected.
+                cover_ratio = 1.0
+                if active_game not in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") and self._points:
+                    ds = [pt["dist"] for pt in self._points if 0.0 <= pt["dist"] <= track_length * 1.05]
+                    cover_ratio = ((max(ds) - min(ds)) / max(1.0, track_length)) if ds else 0.0
+                lap_ok = covered_track or (self._lap_started_cleanly and cover_ratio >= 0.70)
+                if lap_ok and len(self._points) >= 30 and valid_time:
                     completed_lap = self._build_and_save_lap(snap)
                     self._last_saved_lap_num = current_laps
+                else:
+                    print(
+                        f"[LAP SKIPPED] pts={len(self._points)} cover={cover_ratio:.2f} "
+                        f"clean={self._lap_started_cleanly} time={int(g.iLastTime)}ms"
+                    )
 
                 # Start new lap cleanly
                 self.reset_current_lap()
@@ -434,6 +455,7 @@ class LapRecorder:
                 )
             self._last_completed_laps = int(g.completedLaps)
             self._last_norm_pos = norm_pos
+            self._last_ilast_time = int(g.iLastTime)
         else:
             # Track pit lane & stationary maintenance duration while in pit
             if is_in_pit and status == 2:
@@ -678,6 +700,12 @@ class LapRecorder:
 
         # Ensure sector times sum consistently
         s1, s2, s3 = self._sector_times_ms
+        # ACC/AC publish lastSectorTime as CUMULATIVE splits (S1, S1+S2): convert to individual sectors
+        if s1 > 0 and s2 > s1 and (lap_time_ms - s2) > 0:
+            if (lap_time_ms - s1 - s2) < lap_time_ms * 0.12:
+                cum2 = s2
+                s2 = cum2 - s1
+                s3 = lap_time_ms - cum2
         if s1 > 0 and s2 > 0 and s3 <= 0:
             s3 = max(0, lap_time_ms - s1 - s2)
         elif s1 == 0 or s2 == 0 or s3 == 0:
