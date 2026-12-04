@@ -109,6 +109,7 @@ class LapRecorder:
             "F1", "F1 23", "F1 24", "F1 25", "F1 26",
             "RaceRoom", "iRacing", "LMU", "AMS2",
             "DiRT Rally", "DiRT Rally 2.0",
+            "AC EVO", "AC Rally",
         ):
             return clean_ver
 
@@ -126,7 +127,11 @@ class LapRecorder:
                 text=True,
             )
             low = out.lower()
-            if "ac2-win64-shipping.exe" in low:
+            if "assettocorsaevo.exe" in low or "acevo" in low:
+                self._cached_game = "AC EVO"
+            elif "assettocorsarally.exe" in low or "acrally" in low or "acr-win64-shipping.exe" in low:
+                self._cached_game = "AC Rally"
+            elif "ac2-win64-shipping.exe" in low:
                 self._cached_game = "ACC"
             elif "acs.exe" in low or "acs_x86.exe" in low:
                 self._cached_game = "AC"

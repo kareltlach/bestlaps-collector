@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.1"
+COLLECTOR_VERSION = "2.9.2"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -300,6 +300,8 @@ SIM_POLL_HZ_PROFILES: dict[str, int] = {
     "RaceRoom": 200,
     "DiRT Rally": 60,
     "DiRT Rally 2.0": 60,
+    "AC EVO": 333,
+    "AC Rally": 333,
     "iRacing": 120,   # Polls at 120Hz synced to SessionTick (60Hz native, zero missed ticks)
     "GT7": 240,       # Non-blocking UDP drain (60-120Hz native)
     "F1": 240,
@@ -1451,6 +1453,8 @@ def run_gui() -> None:
         ("RaceRoom", "ALPHA", PURPLE, "#261738", "PC", "assets/raceroom.jpg"),
         ("DiRT Rally", "BETA", AMBER, "#2A2112", "PC", "assets/dirt_rally.jpg"),
         ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC", "assets/dirt_rally_2.jpg"),
+        ("AC EVO", "BETA", AMBER, "#2A2112", "PC · 333Hz", "assets/ac_evo.jpg"),
+        ("AC Rally", "BETA", AMBER, "#2A2112", "PC · 333Hz", "assets/ac_rally.jpg"),
     ]
     cover_refs: list[ImageTk.PhotoImage] = []
     sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
@@ -1752,6 +1756,9 @@ def run_gui() -> None:
         "rrre64.exe": "RaceRoom",
         "drt.exe": "DiRT Rally",
         "dirtrally2.exe": "DiRT Rally 2.0",
+        "assettocorsaevo.exe": "AC EVO",
+        "assettocorsarally.exe": "AC Rally",
+        "acr-win64-shipping.exe": "AC Rally",
     }
 
     def _detect_running_sim_process() -> str:
@@ -1955,7 +1962,7 @@ def run_gui() -> None:
 
     tk.Label(
         splash,
-        text=f"v{COLLECTOR_VERSION}  •  14 SIMULADORES  •  0% GPU",
+        text=f"v{COLLECTOR_VERSION}  •  16 SIMULADORES  •  0% GPU",
         font=("Consolas", 8),
         fg="#52525B",
         bg="#08080A",
