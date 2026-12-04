@@ -11,6 +11,7 @@ from typing import Optional
 
 from acc_structs import SPageFileGraphic, SPageFilePhysics, SPageFileStatic
 from ams2_reader import AMS2SharedMemoryReader
+from dirt_rally_reader import DiRTRallyUDPReader
 from f1_reader import F1UDPReader
 from forza_reader import ForzaUDPReader
 from gt7_reader import GT7UDPReader
@@ -97,6 +98,7 @@ class ACCSharedMemoryReader:
         self._gt7 = GT7UDPReader()
         self._forza = ForzaUDPReader()
         self._f1 = F1UDPReader()
+        self._dirt = DiRTRallyUDPReader()
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
@@ -140,7 +142,10 @@ class ACCSharedMemoryReader:
             forza_snap = self._forza.read()
             if forza_snap is not None:
                 return forza_snap
-            return self._f1.read()
+            f1_snap = self._f1.read()
+            if f1_snap is not None:
+                return f1_snap
+            return self._dirt.read()
 
         try:
             physics = self._physics.read_struct(SPageFilePhysics)
@@ -155,7 +160,7 @@ class ACCSharedMemoryReader:
                 self._stale_ticks += 1
                 if self._stale_ticks > 60:
                     # Check if another simulator became active -> switch immediately!
-                    for alt in (self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1):
+                    for alt in (self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt):
                         alt_snap = alt.read()
                         if alt_snap is not None:
                             self._stale_ticks = 0
