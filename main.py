@@ -544,7 +544,7 @@ def run_gui() -> None:
         pass
     dpi_scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
     win_w = int(round(920 * dpi_scale))
-    win_h = int(round(560 * dpi_scale))
+    win_h = int(round(680 * dpi_scale))
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
     win_w = min(win_w, screen_w - 40)
@@ -552,7 +552,7 @@ def run_gui() -> None:
     pos_x = max(0, (screen_w - win_w) // 2)
     pos_y = max(0, (screen_h - win_h) // 2)
     root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-    root.resizable(False, False)
+    root.resizable(True, True)
     root.configure(bg=BG)
 
     try:
