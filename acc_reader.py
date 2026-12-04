@@ -9,6 +9,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Optional
 
+from ac_evo_reader import ACEVOSharedMemoryReader
 from acc_structs import SPageFileGraphic, SPageFilePhysics, SPageFileStatic
 from ams2_reader import AMS2SharedMemoryReader
 from dirt_rally_reader import DiRTRallyUDPReader
@@ -91,6 +92,7 @@ class ACCSharedMemoryReader:
         self._physics = _Win32SharedMem(self.PHYSICS_MAP, ctypes.sizeof(SPageFilePhysics))
         self._graphics = _Win32SharedMem(self.GRAPHICS_MAP, ctypes.sizeof(SPageFileGraphic))
         self._static = _Win32SharedMem(self.STATIC_MAP, ctypes.sizeof(SPageFileStatic))
+        self._ac_evo = ACEVOSharedMemoryReader()
         self._lmu = LMUSharedMemoryReader()
         self._iracing = iRacingSharedMemoryReader()
         self._ams2 = AMS2SharedMemoryReader()
@@ -124,6 +126,9 @@ class ACCSharedMemoryReader:
 
     def read(self) -> Optional[ACCSnapshot]:
         if not self._connected and not self.connect():
+            ac_evo_snap = self._ac_evo.read()
+            if ac_evo_snap is not None:
+                return ac_evo_snap
             lmu_snap = self._lmu.read()
             if lmu_snap is not None:
                 return lmu_snap
@@ -160,7 +165,7 @@ class ACCSharedMemoryReader:
                 self._stale_ticks += 1
                 if self._stale_ticks > 60:
                     # Check if another simulator became active -> switch immediately!
-                    for alt in (self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt):
+                    for alt in (self._ac_evo, self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt):
                         alt_snap = alt.read()
                         if alt_snap is not None:
                             self._stale_ticks = 0
