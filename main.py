@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.5"
+COLLECTOR_VERSION = "2.9.6"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -1834,40 +1834,44 @@ def run_gui() -> None:
         return ""
 
     def sync_ui() -> None:
-        if RECORDING_ENABLED != last_ui_state[0]:
-            last_ui_state[0] = RECORDING_ENABLED
-            apply_ui_state()
+        try:
+            if RECORDING_ENABLED != last_ui_state[0]:
+                last_ui_state[0] = RECORDING_ENABLED
+                apply_ui_state()
 
-        # Every ~1.5s, scan running Windows processes so we show the open game even in the menu
-        if proc_check_counter[0] % 6 == 0:
-            detected_proc_game[0] = _detect_running_sim_process()
-        proc_check_counter[0] += 1
+            # Every ~1.0s, scan running Windows processes so we show the open game even in the menu
+            if proc_check_counter[0] % 4 == 0:
+                detected_proc_game[0] = _detect_running_sim_process()
+            proc_check_counter[0] += 1
 
-        telem_card = _match_sim_card(ACTIVE_GAME) if ACC_CONNECTED else ""
-        active_card = telem_card or detected_proc_game[0]
-        mode_tag = "live" if telem_card else ("open" if active_card else "")
+            telem_card = _match_sim_card(ACTIVE_GAME) if ACC_CONNECTED else ""
+            active_card = telem_card or detected_proc_game[0]
+            mode_tag = "live" if telem_card else ("open" if active_card else "")
 
-        if (active_card, mode_tag) != last_active_card[0]:
-            last_active_card[0] = (active_card, mode_tag)
-            for name, (card_w, badge_w, def_txt, def_fg, def_bg) in sim_card_widgets.items():
-                if name == active_card and mode_tag == "live":
-                    card_w.configure(highlightbackground=GREEN, highlightthickness=2)
-                    badge_w.configure(text=" ● ATIVO ", fg=GREEN, bg="#0D2B1A")
-                elif name == active_card and mode_tag == "open":
-                    card_w.configure(highlightbackground=CYAN, highlightthickness=2)
-                    badge_w.configure(text=" ● ABERTO ", fg=CYAN, bg="#0C242C")
-                else:
-                    card_w.configure(highlightbackground=BORDER, highlightthickness=1)
-                    badge_w.configure(text=def_txt, fg=def_fg, bg=def_bg)
+            if (active_card, mode_tag) != last_active_card[0]:
+                last_active_card[0] = (active_card, mode_tag)
+                for name, (card_w, badge_w, def_txt, def_fg, def_bg) in sim_card_widgets.items():
+                    if name == active_card and mode_tag == "live":
+                        card_w.configure(highlightbackground=GREEN, highlightthickness=2)
+                        badge_w.configure(text=" ● ATIVO ", fg=GREEN, bg="#0D2B1A")
+                    elif name == active_card and mode_tag == "open":
+                        card_w.configure(highlightbackground=CYAN, highlightthickness=2)
+                        badge_w.configure(text=" ● ABERTO ", fg=CYAN, bg="#0C242C")
+                    else:
+                        card_w.configure(highlightbackground=BORDER, highlightthickness=1)
+                        badge_w.configure(text=def_txt, fg=def_fg, bg=def_bg)
 
-        if ACC_CONNECTED and (telem_card or ACTIVE_GAME):
-            sim_txt = f"{telem_card or ACTIVE_GAME} · {'Em pista' if ACC_IN_TRACK else 'Conectado'}"
-        elif detected_proc_game[0]:
-            sim_txt = f"{detected_proc_game[0]} aberto (no menu)"
-        else:
-            sim_txt = "Aguardando sim"
-        conn_var.set(_tr(f"{sim_txt} • {len(CLIENTS)} aba(s)"))
-        root.after(250, sync_ui)
+            if ACC_CONNECTED and (telem_card or ACTIVE_GAME):
+                sim_txt = f"{telem_card or ACTIVE_GAME} · {'Em pista' if ACC_IN_TRACK else 'Conectado'}"
+            elif detected_proc_game[0]:
+                sim_txt = f"{detected_proc_game[0]} · Aberto"
+            else:
+                sim_txt = "Aguardando sim"
+            conn_var.set(_tr(f"{sim_txt} • {len(CLIENTS)} aba(s)"))
+        except Exception as _ui_err:
+            print(f"[COLLECTOR UI] sync_ui error: {_ui_err}")
+        finally:
+            root.after(250, sync_ui)
 
     # Auto-fit window height to all 14 simulator cards + security box + footer (zero clipping)
     root.update_idletasks()
