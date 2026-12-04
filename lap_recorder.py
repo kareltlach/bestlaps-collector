@@ -877,7 +877,21 @@ class LapRecorder:
 
         # Compute exact real track length from recorded (x, z) trajectory for games without native spline length
         # (GT7, Forza Motorsport, Forza Horizon 4/5/6) or whenever track_length fell back to 5000m
+        # Closed-loop closure correction for iRacing (eliminates any residual dead-reckoning drift on closed circuits)
         game_name = self._detect_active_game(getattr(s, "smVersion", ""))
+        if game_name == "iRacing" and len(sorted_points) >= 60:
+            x0, z0 = float(sorted_points[0]["x"]), float(sorted_points[0]["z"])
+            xn, zn = float(sorted_points[-1]["x"]), float(sorted_points[-1]["z"])
+            err_x = xn - x0
+            err_z = zn - z0
+            closure_err = math.hypot(err_x, err_z)
+            if 1.5 < closure_err < 120.0:
+                denom = float(len(sorted_points) - 1)
+                for idx_p, pt in enumerate(sorted_points):
+                    frac = idx_p / denom
+                    pt["x"] = round(float(pt["x"]) - err_x * frac, 3)
+                    pt["z"] = round(float(pt["z"]) - err_z * frac, 3)
+
         if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") or abs(track_length - 5000.0) < 0.01:
             path_len = 0.0
             for idx_p in range(1, len(sorted_points)):

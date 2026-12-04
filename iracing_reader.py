@@ -408,11 +408,19 @@ class iRacingSharedMemoryReader:
                 self._last_lat = lat
                 self._last_lon = lon
             elif speed_ms >= 2.0 and tick_delta > 0:
-                # Dead-reckon smoothly at 60Hz if GPS Lat/Lon stalled on this tick
+                # High-precision 2D velocity-vector dead-reckoning (VelocityX forward + VelocityY lateral
+                # rotated by YawNorth) so slip angle / drifting never introduces heading error!
                 dt = min(0.1, tick_delta / 60.0)
                 yaw_n = self._get_var(buf, "YawNorth", 0.0)
-                wx = self._last_wx + math.sin(yaw_n) * speed_ms * dt
-                wz = self._last_wz - math.cos(yaw_n) * speed_ms * dt
+                vx_body = self._get_var(buf, "VelocityX", speed_ms)
+                vy_body = self._get_var(buf, "VelocityY", 0.0)
+                sin_y = math.sin(yaw_n)
+                cos_y = math.cos(yaw_n)
+                # Forward = (sin_y, -cos_y) in (East/+X, South/+Z); Left = (-cos_y, -sin_y)
+                world_vx = vx_body * sin_y - vy_body * cos_y
+                world_vz = -vx_body * cos_y - vy_body * sin_y
+                wx = self._last_wx + world_vx * dt
+                wz = self._last_wz + world_vz * dt
                 self._last_wx = wx
                 self._last_wz = wz
             else:
