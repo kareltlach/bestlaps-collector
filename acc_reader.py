@@ -233,6 +233,11 @@ class ACCSharedMemoryReader:
             self._acr_check_counter += 1
             if self._is_ac_rally:
                 static.smVersion = "AC Rally"
+                # AC Rally leaves graphics.status == 0 (AC_OFF) and isValidLap == 0 even when live on stage!
+                if static.carModel and static.track and graphics.status == 0 and (physics.packetId > 0 or graphics.packetId > 0):
+                    graphics.status = 2  # AC_LIVE
+                if graphics.status == 2:
+                    graphics.isValidLap = 1
 
             return ACCSnapshot(physics=physics, graphics=graphics, static=static)
         except Exception:
