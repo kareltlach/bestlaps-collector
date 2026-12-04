@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.6"
+COLLECTOR_VERSION = "2.9.7"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -1760,6 +1760,7 @@ def run_gui() -> None:
         "dirtrally2_0.exe": "DiRT Rally 2.0",
         "assettocorsaevo.exe": "AC EVO",
         "acevo.exe": "AC EVO",
+        "acr.exe": "AC Rally",
         "assettocorsarally.exe": "AC Rally",
         "acrally.exe": "AC Rally",
         "acr-win64-shipping.exe": "AC Rally",

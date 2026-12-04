@@ -104,6 +104,51 @@ class ACCSharedMemoryReader:
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
+        self._acr_check_counter: int = 0
+        self._is_ac_rally: bool = False
+
+    @staticmethod
+    def _is_acr_process_running() -> bool:
+        try:
+            TH32CS_SNAPPROCESS = 0x00000002
+
+            class _PE32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if not snap or snap == wintypes.HANDLE(-1).value:
+                return False
+            try:
+                pe = _PE32W()
+                pe.dwSize = ctypes.sizeof(_PE32W)
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        exe = pe.szExeFile.lower()
+                        if exe in ("acr.exe", "acrally.exe", "assettocorsarally.exe", "acr-win64-shipping.exe", "assettocorsarally-win64-shipping.exe"):
+                            return True
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            pass
+        return False
 
     @property
     def is_connected(self) -> bool:
@@ -181,6 +226,13 @@ class ACCSharedMemoryReader:
             else:
                 self._last_packet_id = pkt
                 self._stale_ticks = 0
+
+            # Distinguish Assetto Corsa Rally (acr.exe) which shares Local\acpmf_* with ACC
+            if self._acr_check_counter % 120 == 0:
+                self._is_ac_rally = self._is_acr_process_running()
+            self._acr_check_counter += 1
+            if self._is_ac_rally:
+                static.smVersion = "AC Rally"
 
             return ACCSnapshot(physics=physics, graphics=graphics, static=static)
         except Exception:
