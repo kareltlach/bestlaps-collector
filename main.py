@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.0"
+COLLECTOR_VERSION = "2.9.1"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -1109,14 +1109,17 @@ def run_gui() -> None:
                 # Create hidden batch script with retry loop to wait until old exe exits,
                 # remove old exe, move new exe into exact same path, relaunch it, and self-delete.
                 bat_path = os.path.join(tempfile.gettempdir(), "bestlaps_updater.bat")
+                exe_dir = os.path.dirname(exe_path) or tempfile.gettempdir()
                 bat_content = (
                     "@echo off\r\n"
                     "setlocal\r\n"
+                    "set PYINSTALLER_RESET_ENVIRONMENT=1\r\n"
                     "set _MEIPASS=\r\n"
                     "set _MEIPASS2=\r\n"
                     "set TCL_LIBRARY=\r\n"
                     "set TK_LIBRARY=\r\n"
                     "set PYTHONHOME=\r\n"
+                    "set PYTHONPATH=\r\n"
                     "set /a tries=0\r\n"
                     ":retry\r\n"
                     "timeout /t 1 /nobreak >nul\r\n"
@@ -1126,7 +1129,8 @@ def run_gui() -> None:
                     "  if %tries% LSS 25 goto retry\r\n"
                     ")\r\n"
                     f'move /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
-                    f'if exist "{exe_path}" start "" "{exe_path}"\r\n'
+                    "timeout /t 1 /nobreak >nul\r\n"
+                    f'if exist "{exe_path}" start "" /D "{exe_dir}" "{exe_path}"\r\n'
                     f'del /F /Q "{new_exe}" >nul 2>&1\r\n'
                     'del /F /Q "%~f0" >nul 2>&1\r\n'
                 )
@@ -1136,12 +1140,17 @@ def run_gui() -> None:
                 clean_env = {
                     k: v
                     for k, v in os.environ.items()
-                    if k.upper() not in ("_MEIPASS", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME")
+                    if k.upper() not in ("_MEIPASS", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH")
                 }
+                clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+                if "PATH" in clean_env:
+                    clean_env["PATH"] = os.pathsep.join(
+                        p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
+                    )
                 subprocess.Popen(
                     ["cmd", "/c", bat_path],
                     env=clean_env,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
+                    creationflags=(0x08000000 | 0x00000008) if os.name == "nt" else 0,
                     close_fds=True,
                 )
                 root.after(250, root.destroy)
@@ -1440,8 +1449,8 @@ def run_gui() -> None:
         ("F1 24", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
         ("F1 25", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
         ("RaceRoom", "ALPHA", PURPLE, "#261738", "PC", "assets/raceroom.jpg"),
-        ("DiRT Rally", "BETA", AMBER, "#2A2112", "PC · UDP 20778", ""),
-        ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC · UDP 20778", ""),
+        ("DiRT Rally", "BETA", AMBER, "#2A2112", "PC · UDP 20778", "assets/dirt_rally.jpg"),
+        ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC · UDP 20778", "assets/dirt_rally_2.jpg"),
     ]
     cover_refs: list[ImageTk.PhotoImage] = []
     sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
@@ -1848,14 +1857,15 @@ def run_gui() -> None:
         conn_var.set(_tr(f"{sim_txt} • {len(CLIENTS)} aba(s)"))
         root.after(250, sync_ui)
 
-    # Keep exact horizontal rectangular desktop size (fixed, non-resizable)
+    # Auto-fit window height to all 14 simulator cards + security box + footer (zero clipping)
     root.update_idletasks()
     fit_w = win_w
-    fit_h = win_h
+    fit_h = min(max(win_h, root.winfo_reqheight() + 18), screen_h - 60)
     fit_x = max(0, (screen_w - fit_w) // 2)
     fit_y = max(0, (screen_h - fit_h) // 2)
     root.geometry(f"{fit_w}x{fit_h}+{fit_x}+{fit_y}")
-    root.resizable(False, False)
+    root.minsize(fit_w, fit_h)
+    root.resizable(True, True)
 
     # ── Animated High-Speed Racing Intro Splash Screen ───────────────────────
     splash = tk.Frame(root, bg="#08080A")
