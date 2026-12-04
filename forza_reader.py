@@ -232,7 +232,7 @@ class ForzaUDPReader:
         graphics.status = 2
         graphics.isInPit = 0
         # Session type: 2=Corrida when in an active race (race_pos > 0 or curr_lap_s > 0), 0=Treino in Freeroam
-        graphics.session = 2 if (race_pos > 0 or curr_lap_s > 0.0) else 0
+        graphics.session = 2 if race_pos > 0 else 0
         graphics.completedLaps = max(0, int(lap_num))
         graphics.iCurrentTime = max(0, int(curr_lap_s * 1000.0)) if curr_lap_s > 0 else 0
         graphics.iLastTime = max(0, int(last_lap_s * 1000.0)) if last_lap_s > 0 else 0

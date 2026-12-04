@@ -472,15 +472,34 @@ class ACEVOSharedMemoryReader:
             gfx = SPageFileGraphic()
             gfx.packetId = evo_g.packetId
             gfx.status = evo_g.status
-            # Map AC EVO session type to ACC session enum:
-            # ACEVO: 0=TimeAttack, 1=Race, 2=HotStint, 3=Cruise -> ACC: 0=Practice, 1=Qualify, 2=Race
+            # Map AC EVO session_name (primary) and session enum (fallback) to AC_SESSION_TYPE:
+            # 0=Treino, 1=Classificação, 2=Corrida, 3=Hotlap, 4=Time Attack, 5=Drift, 6=Drag, 7=Hotstint, 8=Superpole
             if evo_s is not None:
-                if evo_s.session == 1:
+                sname = _decode_cstr(evo_s.session_name).lower()
+                if "race" in sname or "corrida" in sname:
+                    gfx.session = 2
+                elif "qualif" in sname or "classif" in sname:
+                    gfx.session = 1
+                elif "superpole" in sname:
+                    gfx.session = 8
+                elif "hotstint" in sname or "hot-stint" in sname or "hot stint" in sname:
+                    gfx.session = 7
+                elif "hotlap" in sname or "hot lap" in sname:
+                    gfx.session = 3
+                elif "time attack" in sname or "time_attack" in sname or "time trial" in sname:
+                    gfx.session = 4
+                elif "drift" in sname:
+                    gfx.session = 5
+                elif "drag" in sname:
+                    gfx.session = 6
+                elif "practice" in sname or "treino" in sname or "cruise" in sname or "free" in sname:
+                    gfx.session = 0
+                elif evo_s.session == 1:
                     gfx.session = 2  # Race
-                elif evo_s.session == 0:
-                    gfx.session = 1  # Qualify / Time Attack
+                elif evo_s.session == 2:
+                    gfx.session = 7  # Hotstint
                 else:
-                    gfx.session = 0  # Practice / HotStint / Cruise
+                    gfx.session = 0  # Practice / Default
             else:
                 gfx.session = 0
 
