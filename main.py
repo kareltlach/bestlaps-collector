@@ -1449,8 +1449,8 @@ def run_gui() -> None:
         ("F1 24", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
         ("F1 25", "ALPHA", PURPLE, "#261738", "PC · PS5 · Xbox", "assets/f1.jpg"),
         ("RaceRoom", "ALPHA", PURPLE, "#261738", "PC", "assets/raceroom.jpg"),
-        ("DiRT Rally", "BETA", AMBER, "#2A2112", "PC · UDP 20778", "assets/dirt_rally.jpg"),
-        ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC · UDP 20778", "assets/dirt_rally_2.jpg"),
+        ("DiRT Rally", "BETA", AMBER, "#2A2112", "PC", "assets/dirt_rally.jpg"),
+        ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC", "assets/dirt_rally_2.jpg"),
     ]
     cover_refs: list[ImageTk.PhotoImage] = []
     sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
