@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.8"
+COLLECTOR_VERSION = "2.9.9"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False

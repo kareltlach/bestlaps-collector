@@ -101,6 +101,12 @@ class LapRecorder:
         self._last_wheel_axes: Dict[int, tuple] = {}
         self._last_hw_poll_ts: float = 0.0
         self._last_ilast_time: Optional[int] = None
+        # Rally point-to-point stage tracking (AC Rally has no S/F line and completedLaps never increments)
+        self._rally_done: bool = False
+        self._rally_max_norm: float = 0.0
+        self._rally_frozen_ticks: int = 0
+        self._rally_last_ms: int = 0
+        self._rally_start_ts: Optional[float] = None
 
     def _detect_active_game(self, sm_version: str = "") -> str:
         clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
@@ -152,6 +158,74 @@ class LapRecorder:
         self._hw_wheel_hits = 0
         self._active_realtime_device = None
         self._hd_recorder.reset()
+        self._rally_max_norm = 0.0
+        self._rally_frozen_ticks = 0
+        self._rally_start_ts = None
+
+    def _rally_stage_step(self, snap: ACCSnapshot, norm_pos: float, cur_ms: int) -> Optional[Dict[str, Any]]:
+        """Point-to-point stage recorder: saves the WHOLE stage run as one lap (finish, restart or abort)."""
+        g = snap.graphics
+        p = snap.physics
+        speed = float(p.speedKmh)
+
+        if self._rally_done:
+            # Waiting for the next stage start (clock reset or car back at the start line)
+            if norm_pos < 0.05 or cur_ms + 3000 < self._rally_last_ms:
+                self._rally_done = False
+                self.reset_current_lap()
+            self._rally_last_ms = cur_ms
+            return None
+
+        pts = self._points
+        if not pts:
+            self._rally_last_ms = cur_ms
+            return None
+
+        self._rally_max_norm = max(self._rally_max_norm, norm_pos)
+        last_pt_ms = int(pts[-1]["timeMs"])
+        if cur_ms == self._rally_last_ms and speed < 8.0:
+            self._rally_frozen_ticks += 1
+        else:
+            self._rally_frozen_ticks = 0
+        self._rally_last_ms = cur_ms
+
+        clock_reset = cur_ms + 3000 < last_pt_ms
+        wrapped = (
+            self._last_norm_pos is not None and self._last_norm_pos > 0.9 and norm_pos < 0.05
+        )
+        new_ilast = (
+            self._last_ilast_time is not None
+            and int(g.iLastTime) > 5000
+            and int(g.iLastTime) != self._last_ilast_time
+        )
+        finished = self._rally_max_norm >= 0.97 and (
+            speed < 8.0 or self._rally_frozen_ticks > 60 or clock_reset or wrapped or new_ilast
+        )
+        aborted = (clock_reset or wrapped) and self._rally_max_norm >= 0.50 and not finished
+
+        if not (finished or aborted):
+            return None
+
+        saved: Optional[Dict[str, Any]] = None
+        if len(pts) >= 30 and last_pt_ms > 5000:
+            if not finished:
+                self._lap_is_valid = False
+            elapsed_ms = last_pt_ms
+            if new_ilast and 5000 < int(g.iLastTime) < 3_600_000 and abs(int(g.iLastTime) - last_pt_ms) < 4000:
+                elapsed_ms = int(g.iLastTime)
+            saved = self._build_and_save_lap(snap, force_time_ms=elapsed_ms)
+        else:
+            print(f"[STAGE SKIPPED] pts={len(pts)} time={last_pt_ms}ms")
+
+        self.reset_current_lap()
+        self._lap_started_cleanly = True
+        self._lap_air_temp = float(p.airTemp)
+        self._lap_road_temp = float(p.roadTemp)
+        self._lap_tyre_compound = _clean_str(g.tyreCompound) or "dry_compound"
+        self._fuel_at_lap_start = round(float(p.fuel), 3)
+        # After a real finish wait for the next start; after restart/abort keep recording the new run
+        self._rally_done = bool(finished and not (clock_reset or wrapped))
+        return saved
 
     def process_snapshot(self, snap: ACCSnapshot) -> Dict[str, Any]:
         """
@@ -368,6 +442,19 @@ class LapRecorder:
                 ):
                     lap_crossed = True
 
+            rally_mode = active_game == "AC Rally"
+            if rally_mode:
+                # Point-to-point stage: circuit lap-crossing logic does not apply
+                lap_crossed = False
+                if not self._points:
+                    self._rally_start_ts = time.time()
+                if int(g.iCurrentTime) <= 0 and float(p.speedKmh) > 1.0 and self._rally_start_ts:
+                    # Some builds never publish the stage clock: synthesize it from wall time
+                    live_point["timeMs"] = int((time.time() - self._rally_start_ts) * 1000.0)
+                rally_lap = self._rally_stage_step(snap, norm_pos, int(live_point["timeMs"]))
+                if rally_lap is not None:
+                    completed_lap = rally_lap
+
             if lap_crossed:
                 # Guard against 1-3 tick desync between completedLaps and normPos wrap (30 ticks = ~0.3s)
                 self._lap_cross_cooldown = 30
@@ -448,7 +535,11 @@ class LapRecorder:
             # Strict frame/tick deduplication (zero duplicated frames regardless of polling Hz)
             frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 6))
             is_new_frame = frame_sig != self._last_recorded_frame_sig
-            if is_new_frame and not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly):
+            if (
+                is_new_frame
+                and not (rally_mode and self._rally_done)
+                and not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly and not rally_mode)
+            ):
                 self._last_recorded_frame_sig = frame_sig
                 self._points.append(live_point)
                 self._hd_recorder.push_sample(
@@ -695,14 +786,17 @@ class LapRecorder:
             return "Mouse"
         return "Teclado"
 
-    def _build_and_save_lap(self, snap: ACCSnapshot) -> Dict[str, Any]:
+    def _build_and_save_lap(self, snap: ACCSnapshot, force_time_ms: int = 0) -> Dict[str, Any]:
         g = snap.graphics
         s = snap.static
 
         track = _clean_str(s.track) or "unknown_track"
         car = _clean_str(s.carModel) or "unknown_car"
         last_pt_time = int(self._points[-1]["timeMs"]) if self._points else 0
-        lap_time_ms = int(g.iLastTime) if 5000 < int(g.iLastTime) < 3_600_000 else last_pt_time
+        if force_time_ms and force_time_ms > 0:
+            lap_time_ms = int(force_time_ms)
+        else:
+            lap_time_ms = int(g.iLastTime) if 5000 < int(g.iLastTime) < 3_600_000 else last_pt_time
         track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
 
         # Ensure sector times sum consistently
