@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.9"
+COLLECTOR_VERSION = "2.9.10"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = False
@@ -368,6 +368,12 @@ async def telemetry_loop() -> None:
             snap = None
 
         if snap is None:
+            try:
+                flushed_lap = recorder.flush_pending()
+                if flushed_lap is not None and RECORDING_ENABLED:
+                    await broadcast({"type": "lap", "lap": flushed_lap})
+            except Exception as exc:
+                print(f"[COLLECTOR] Erro ao salvar etapa pendente: {exc}")
             ACC_CONNECTED = False
             ACC_IN_TRACK = False
             ACTIVE_GAME = ""

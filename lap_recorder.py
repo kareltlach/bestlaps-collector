@@ -107,6 +107,9 @@ class LapRecorder:
         self._rally_frozen_ticks: int = 0
         self._rally_last_ms: int = 0
         self._rally_start_ts: Optional[float] = None
+        self._rally_path_m: float = 0.0
+        self._rally_last_snap: Optional[ACCSnapshot] = None
+        self._rally_active: bool = False
 
     def _detect_active_game(self, sm_version: str = "") -> str:
         clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
@@ -161,12 +164,42 @@ class LapRecorder:
         self._rally_max_norm = 0.0
         self._rally_frozen_ticks = 0
         self._rally_start_ts = None
+        self._rally_path_m = 0.0
 
-    def _rally_stage_step(self, snap: ACCSnapshot, norm_pos: float, cur_ms: int) -> Optional[Dict[str, Any]]:
+    def flush_pending(self) -> Optional[Dict[str, Any]]:
+        """Save an in-progress rally stage when the game leaves the stage (menu, results, exit, no data)."""
+        if not self._rally_active or self._rally_done or self._rally_last_snap is None:
+            return None
+        pts = self._points
+        snap = self._rally_last_snap
+        self._rally_active = False
+        last_ms = int(pts[-1]["timeMs"]) if pts else 0
+        track_len = float(snap.static.trackSPlineLength or 0.0)
+        enough = len(pts) >= 30 and last_ms >= 10000 and (
+            self._rally_max_norm >= 0.50 or self._rally_path_m >= 1000.0
+        )
+        print(
+            f"[STAGE FLUSH] pts={len(pts)} time={last_ms}ms maxNorm={self._rally_max_norm:.3f} "
+            f"path={self._rally_path_m:.0f}m len={track_len:.0f}m save={enough}"
+        )
+        saved: Optional[Dict[str, Any]] = None
+        if enough:
+            full = self._rally_max_norm >= 0.90 or (track_len > 100 and self._rally_path_m >= 0.9 * track_len)
+            if not full:
+                self._lap_is_valid = False
+            saved = self._build_and_save_lap(snap, force_time_ms=last_ms)
+        self.reset_current_lap()
+        self._rally_done = False
+        return saved
+
+    def _rally_stage_step(self, snap: ACCSnapshot, norm_pos: float, cur_ms: int, x: float, z: float) -> Optional[Dict[str, Any]]:
         """Point-to-point stage recorder: saves the WHOLE stage run as one lap (finish, restart or abort)."""
         g = snap.graphics
         p = snap.physics
         speed = float(p.speedKmh)
+        self._rally_last_snap = snap
+        self._rally_active = True
+        track_len = float(snap.static.trackSPlineLength or 0.0)
 
         if self._rally_done:
             # Waiting for the next stage start (clock reset or car back at the start line)
@@ -182,6 +215,9 @@ class LapRecorder:
             return None
 
         self._rally_max_norm = max(self._rally_max_norm, norm_pos)
+        seg = math.hypot(x - float(pts[-1]["x"]), z - float(pts[-1]["z"]))
+        if seg < 100.0:
+            self._rally_path_m += seg
         last_pt_ms = int(pts[-1]["timeMs"])
         if cur_ms == self._rally_last_ms and speed < 8.0:
             self._rally_frozen_ticks += 1
@@ -198,10 +234,11 @@ class LapRecorder:
             and int(g.iLastTime) > 5000
             and int(g.iLastTime) != self._last_ilast_time
         )
-        finished = self._rally_max_norm >= 0.97 and (
+        covered = self._rally_max_norm >= 0.90 or (track_len > 100.0 and self._rally_path_m >= 0.9 * track_len)
+        finished = covered and (
             speed < 8.0 or self._rally_frozen_ticks > 60 or clock_reset or wrapped or new_ilast
         )
-        aborted = (clock_reset or wrapped) and self._rally_max_norm >= 0.50 and not finished
+        aborted = (clock_reset or wrapped) and (self._rally_max_norm >= 0.50 or self._rally_path_m >= 1000.0) and not finished
 
         if not (finished or aborted):
             return None
@@ -451,7 +488,7 @@ class LapRecorder:
                 if int(g.iCurrentTime) <= 0 and float(p.speedKmh) > 1.0 and self._rally_start_ts:
                     # Some builds never publish the stage clock: synthesize it from wall time
                     live_point["timeMs"] = int((time.time() - self._rally_start_ts) * 1000.0)
-                rally_lap = self._rally_stage_step(snap, norm_pos, int(live_point["timeMs"]))
+                rally_lap = self._rally_stage_step(snap, norm_pos, int(live_point["timeMs"]), coord_x, coord_z)
                 if rally_lap is not None:
                     completed_lap = rally_lap
 
@@ -583,6 +620,10 @@ class LapRecorder:
             # status == 3 is PAUSE: preserve current lap points & state so unpausing resumes seamlessly!
             # Only reset when entering pit lane or leaving live session (OFF=0 / REPLAY=1).
             if is_in_pit or status in (0, 1):
+                if active_game == "AC Rally":
+                    flushed = self.flush_pending()
+                    if flushed is not None:
+                        completed_lap = flushed
                 self._lap_started_cleanly = False
                 self.reset_current_lap()
 
