@@ -1568,14 +1568,15 @@ def run_gui() -> None:
 
     def apply_ui_state() -> None:
         _draw_switch()
+        is_en = current_lang[0] == "en"
         if UPDATE_REQUIRED:
-            status_var.set("● ATUALIZAÇÃO OBRIGATÓRIA")
+            status_var.set("● UPDATE REQUIRED" if is_en else "● ATUALIZAÇÃO OBRIGATÓRIA")
             status_lbl.configure(fg=AMBER)
         elif RECORDING_ENABLED:
-            status_var.set(_tr("● COLETOR ATIVO"))
+            status_var.set("● COLLECTOR ACTIVE" if is_en else "● COLETOR ATIVO")
             status_lbl.configure(fg=GREEN)
         else:
-            status_var.set("● COLETOR DESATIVADO")
+            status_var.set("● COLLECTOR PAUSED" if is_en else "● COLETOR DESATIVADO")
             status_lbl.configure(fg=AMBER)
 
     def toggle(_evt=None) -> None:
