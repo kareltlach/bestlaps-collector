@@ -392,6 +392,9 @@ class iRacingSharedMemoryReader:
             # with 60Hz dead-reckoning fallback (Speed + YawNorth) if Lat/Lon ever stalls while moving!
             lat = self._get_var(buf, "Lat", 0.0)
             lon = self._get_var(buf, "Lon", 0.0)
+            if not on_track:
+                # Reset tick delta while off-track/in-garage so re-entering track never integrates a huge dt
+                self._last_tick = -1
             tick_delta = max(0, best_tick - self._last_tick) if self._last_tick >= 0 else 0
             self._last_tick = best_tick
             gps_changed = (abs(lat - self._last_lat) > 1e-11) or (abs(lon - self._last_lon) > 1e-11)

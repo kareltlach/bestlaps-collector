@@ -795,17 +795,52 @@ def run_gui() -> None:
     lang_pt_btn_ref[0] = lang_pt_btn
     lang_en_btn_ref[0] = lang_en_btn
 
+    def _open_console_firewall() -> None:
+        try:
+            ps_cmd = (
+                "netsh advfirewall firewall delete rule name='BESTLAPS Console UDP' > $null 2>&1; "
+                "netsh advfirewall firewall add rule name='BESTLAPS Console UDP' dir=in action=allow "
+                "protocol=UDP localport=5300,20777,20778,33739,33740 profile=any enable=yes"
+            )
+            ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                "powershell.exe",
+                f'-NoProfile -WindowStyle Hidden -Command "{ps_cmd}"',
+                None,
+                0,
+            )
+            fw_btn.config(text="✓ Firewall OK", fg="#22C55E")
+        except Exception:
+            pass
+
     net_pill = tk.Frame(header_inner, bg="#0D0D10", highlightbackground=BORDER, highlightthickness=1)
     net_pill.pack(side="right")
     tk.Label(
         net_pill,
-        text=f"IP Console: {lan_ip} • ws:8765",
+        text=f"IP Console: {lan_ip} • Forza:5300 • F1:20777",
         font=("Consolas", 8, "bold"),
         fg="#00E5FF",
         bg="#0D0D10",
-        padx=9,
+        padx=8,
         pady=4,
-    ).pack()
+    ).pack(side="left")
+    fw_btn = tk.Button(
+        net_pill,
+        text="🔓 Firewall Xbox/PS5",
+        command=_open_console_firewall,
+        font=("Segoe UI", 7, "bold"),
+        fg="#F59E0B",
+        bg="#18181B",
+        activebackground="#27272A",
+        activeforeground="#FDE68A",
+        relief="flat",
+        bd=0,
+        padx=7,
+        pady=3,
+        cursor="hand2",
+    )
+    fw_btn.pack(side="left", padx=(0, 3), pady=2)
 
     # ── Modern Rounded Glass Button Helper (pure Canvas, zero extra deps) ────
     def _draw_rounded_rect(

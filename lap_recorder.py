@@ -877,6 +877,30 @@ class LapRecorder:
 
         # Compute exact real track length from recorded (x, z) trajectory for games without native spline length
         # (GT7, Forza Motorsport, Forza Horizon 4/5/6) or whenever track_length fell back to 5000m
+        # Strip leading/trailing (0,0) or teleport-jump outlier points (e.g. iRacing Lap 1 before GPS lock)
+        if len(sorted_points) >= 20:
+            trim_start = 0
+            max_head = min(20, len(sorted_points) - 10)
+            for idx_p in range(max_head):
+                p_cur = sorted_points[idx_p]
+                p_nxt = sorted_points[idx_p + 1]
+                jump = math.hypot(float(p_nxt["x"]) - float(p_cur["x"]), float(p_nxt["z"]) - float(p_cur["z"]))
+                if jump > 60.0:
+                    trim_start = idx_p + 1
+            if trim_start > 0:
+                sorted_points = sorted_points[trim_start:]
+
+            trim_end = len(sorted_points)
+            min_tail = max(10, len(sorted_points) - 15)
+            for idx_p in range(len(sorted_points) - 1, min_tail, -1):
+                p_cur = sorted_points[idx_p]
+                p_prv = sorted_points[idx_p - 1]
+                jump = math.hypot(float(p_cur["x"]) - float(p_prv["x"]), float(p_cur["z"]) - float(p_prv["z"]))
+                if jump > 60.0:
+                    trim_end = idx_p
+            if trim_end < len(sorted_points):
+                sorted_points = sorted_points[:trim_end]
+
         # Closed-loop closure correction for iRacing (eliminates any residual dead-reckoning drift on closed circuits)
         game_name = self._detect_active_game(getattr(s, "smVersion", ""))
         if game_name == "iRacing" and len(sorted_points) >= 60:
