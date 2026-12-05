@@ -29,10 +29,10 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.11"
+COLLECTOR_VERSION = "2.9.12"
 VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
-RECORDING_ENABLED = False
+RECORDING_ENABLED = True
 AUTH_AUTHENTICATED = False
 AUTH_USER_NAME = ""
 UPDATE_REQUIRED = False
@@ -1078,6 +1078,13 @@ def run_gui() -> None:
             login_splash.pack_forget()
             body.pack(fill="both", expand=True, padx=16, pady=12)
             showing_splash[0] = False
+            try:
+                root.update_idletasks()
+                req_h = min(root.winfo_reqheight() + 16, screen_h - 60)
+                cur_w = max(win_w, root.winfo_width())
+                root.geometry(f"{cur_w}x{req_h}")
+            except Exception:
+                pass
         elif not AUTH_AUTHENTICATED and not showing_splash[0]:
             body.pack_forget()
             login_splash.pack(fill="both", expand=True, padx=16, pady=12)
@@ -1128,8 +1135,9 @@ def run_gui() -> None:
             import tempfile
             try:
                 exe_path = os.path.abspath(sys.executable)
-                exe_dir = os.path.dirname(exe_path)
-                new_exe = os.path.join(exe_dir, "BestLapCollector_new.exe")
+                exe_dir = os.path.dirname(exe_path) or tempfile.gettempdir()
+                # Download into %TEMP% first so protected folders / OneDrive never throw PermissionError
+                new_exe = os.path.join(tempfile.gettempdir(), "BestLapCollector_new.exe")
                 import ssl
                 req = urllib.request.Request(url, headers={"User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}"})
                 try:
@@ -1149,12 +1157,17 @@ def run_gui() -> None:
                             if total > 0:
                                 pct = min(100, int(downloaded * 100 / total))
                                 root.after(0, lambda p=pct: update_btn_var.set(f"Baixando... {p}%"))
-                # Create hidden batch script with retry loop to wait until old exe exits,
-                # remove old exe, move new exe into exact same path, relaunch it, and self-delete.
+                # Validate downloaded PE executable before replacing current .exe
+                with open(new_exe, "rb") as chk_f:
+                    magic = chk_f.read(2)
+                if magic != b"MZ" or os.path.getsize(new_exe) < 1_000_000:
+                    raise RuntimeError("Download incompleto ou inválido")
+                # Create hidden batch script with UTF-8 codepage (chcp 65001) so accented paths work,
+                # retry loop until old exe exits, move/copy into exact same path, relaunch, and self-delete.
                 bat_path = os.path.join(tempfile.gettempdir(), "bestlaps_updater.bat")
-                exe_dir = os.path.dirname(exe_path) or tempfile.gettempdir()
                 bat_content = (
                     "@echo off\r\n"
+                    "chcp 65001 >nul\r\n"
                     "setlocal\r\n"
                     "set PYINSTALLER_RESET_ENVIRONMENT=1\r\n"
                     "set _MEIPASS=\r\n"
@@ -1169,9 +1182,10 @@ def run_gui() -> None:
                     f'del /F /Q "{exe_path}" >nul 2>&1\r\n'
                     f'if exist "{exe_path}" (\r\n'
                     "  set /a tries+=1\r\n"
-                    "  if %tries% LSS 25 goto retry\r\n"
+                    "  if %tries% LSS 30 goto retry\r\n"
                     ")\r\n"
                     f'move /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
+                    f'if not exist "{exe_path}" copy /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
                     "timeout /t 1 /nobreak >nul\r\n"
                     f'if exist "{exe_path}" start "" /D "{exe_dir}" "{exe_path}"\r\n'
                     f'del /F /Q "{new_exe}" >nul 2>&1\r\n'
@@ -1353,69 +1367,217 @@ def run_gui() -> None:
 
     threading.Thread(target=_check_for_updates, daemon=True).start()
 
-    # ── Status & Controls Card ───────────────────────────────────────────────
-    status_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-    status_card.pack(fill="x", pady=(0, 12))
+    # ── Status & Controls Card (Switch + Windows Startup + System Tray) ──────
+    PREFS_FILE = os.path.join(os.path.expanduser("~"), ".bestlaps_collector_prefs.json")
 
-    status_top = tk.Frame(status_card, bg=CARD)
-    status_top.pack(fill="x", padx=14, pady=(12, 6))
+    def _load_collector_prefs() -> dict:
+        try:
+            if os.path.exists(PREFS_FILE):
+                with open(PREFS_FILE, "r", encoding="utf-8") as pf:
+                    d = json.load(pf)
+                    if isinstance(d, dict):
+                        return d
+        except Exception:
+            pass
+        return {}
+
+    def _save_collector_prefs(d: dict) -> None:
+        try:
+            with open(PREFS_FILE, "w", encoding="utf-8") as pf:
+                json.dump(d, pf)
+        except Exception:
+            pass
+
+    def _is_windows_startup_enabled() -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_READ,
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "BESTLAPSCollector")
+                return bool(val)
+        except Exception:
+            return False
+
+    def _set_windows_startup(enable: bool) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as k:
+                if enable:
+                    exe_cmd = f'"{os.path.abspath(sys.executable)}"' if getattr(sys, "frozen", False) else f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+                    winreg.SetValueEx(k, "BESTLAPSCollector", 0, winreg.REG_SZ, exe_cmd)
+                else:
+                    try:
+                        winreg.DeleteValue(k, "BESTLAPSCollector")
+                    except FileNotFoundError:
+                        pass
+            return True
+        except Exception:
+            return False
+
+    _prefs = _load_collector_prefs()
+    startup_var = tk.BooleanVar(value=_is_windows_startup_enabled())
+    tray_var = tk.BooleanVar(value=bool(_prefs.get("minimize_to_tray", True)))
+    tray_icon_ref: list = [None]
+
+    def _restore_from_tray(*_args) -> None:
+        def _show() -> None:
+            try:
+                root.deiconify()
+                root.state("normal")
+                root.lift()
+                root.focus_force()
+            except Exception:
+                pass
+        root.after(0, _show)
+
+    def _quit_from_tray(*_args) -> None:
+        try:
+            if tray_icon_ref[0] is not None:
+                tray_icon_ref[0].stop()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _ensure_tray_icon() -> None:
+        if tray_icon_ref[0] is not None:
+            return
+        try:
+            import pystray
+            from PIL import Image as _PilImg, ImageDraw as _PilDraw
+
+            icon_img = None
+            ico_candidates = [
+                os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets", "icon.ico"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico"),
+            ]
+            for c_ico in ico_candidates:
+                if os.path.exists(c_ico):
+                    try:
+                        icon_img = _PilImg.open(c_ico).resize((64, 64))
+                        break
+                    except Exception:
+                        pass
+            if icon_img is None:
+                icon_img = _PilImg.new("RGBA", (64, 64), (15, 15, 18, 255))
+                dr = _PilDraw.Draw(icon_img)
+                dr.ellipse((8, 8, 56, 56), fill=(239, 68, 68, 255))
+                dr.ellipse((20, 20, 44, 44), fill=(15, 15, 18, 255))
+
+            menu = pystray.Menu(
+                pystray.MenuItem("Abrir BESTLAPS Coletor", _restore_from_tray, default=True),
+                pystray.MenuItem("Sair", _quit_from_tray),
+            )
+            ic = pystray.Icon("BESTLAPSCollector", icon_img, "BESTLAPS Coletor", menu)
+            tray_icon_ref[0] = ic
+            threading.Thread(target=ic.run, daemon=True).start()
+        except Exception:
+            pass
+
+    def _on_window_minimize(event=None) -> None:
+        if event is not None and event.widget is not root:
+            return
+        if tray_var.get() and root.state() == "iconic":
+            _ensure_tray_icon()
+            root.withdraw()
+
+    root.bind("<Unmap>", _on_window_minimize)
+
+    status_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    status_card.pack(fill="x", pady=(0, 10))
+
+    status_main_row = tk.Frame(status_card, bg=CARD)
+    status_main_row.pack(fill="x", padx=14, pady=(10, 8))
+
+    # Left: Sleek Pill Toggle Switch (starts ON) + Live Status text
+    switch_wrap = tk.Frame(status_main_row, bg=CARD)
+    switch_wrap.pack(side="left")
+
+    switch_cv = tk.Canvas(
+        switch_wrap,
+        width=52,
+        height=28,
+        bg=CARD,
+        highlightthickness=0,
+        bd=0,
+        cursor="hand2",
+    )
+    switch_cv.pack(side="left", padx=(0, 10))
+
+    def _draw_switch() -> None:
+        switch_cv.delete("all")
+        if UPDATE_REQUIRED:
+            track_col = "#27272A"
+            knob_x = 14
+            knob_col = "#64748B"
+            switch_cv.configure(cursor="arrow")
+        elif RECORDING_ENABLED:
+            track_col = GREEN
+            knob_x = 38
+            knob_col = "#FFFFFF"
+            switch_cv.configure(cursor="hand2")
+        else:
+            track_col = "#3F3F46"
+            knob_x = 14
+            knob_col = "#CBD5E1"
+            switch_cv.configure(cursor="hand2")
+        # Pill track
+        switch_cv.create_oval(2, 2, 26, 26, fill=track_col, outline="")
+        switch_cv.create_oval(26, 2, 50, 26, fill=track_col, outline="")
+        switch_cv.create_rectangle(14, 2, 38, 26, fill=track_col, outline="")
+        # Knob
+        switch_cv.create_oval(knob_x - 10, 4, knob_x + 10, 24, fill=knob_col, outline="")
+
+    status_text_col = tk.Frame(switch_wrap, bg=CARD)
+    status_text_col.pack(side="left")
 
     status_var = tk.StringVar(value="● COLETOR ATIVO")
     status_lbl = tk.Label(
-        status_top,
+        status_text_col,
         textvariable=status_var,
-        font=(UI_FONT, 11, "bold"),
+        font=(UI_FONT, 10, "bold"),
         fg=GREEN,
         bg=CARD,
+        anchor="w",
     )
-    status_lbl.pack(side="left")
+    status_lbl.pack(anchor="w")
 
     conn_var = tk.StringVar(value="Aguardando simulador • 0 aba(s)")
     conn_lbl = tk.Label(
-        status_top,
+        status_text_col,
         textvariable=conn_var,
         font=(UI_FONT, 8),
         fg=MUTED,
         bg=CARD,
+        anchor="w",
     )
-    conn_lbl.pack(side="right")
+    conn_lbl.pack(anchor="w")
 
     def apply_ui_state() -> None:
+        _draw_switch()
         if UPDATE_REQUIRED:
             status_var.set("● ATUALIZAÇÃO OBRIGATÓRIA")
             status_lbl.configure(fg=AMBER)
-            btn_toggle.configure(
-                text="🔒 Atualização Obrigatória",
-                bg="#27272A",
-                activebackground="#27272A",
-                fg="#94A3B8",
-                state="disabled",
-                cursor="arrow",
-            )
         elif RECORDING_ENABLED:
             status_var.set(_tr("● COLETOR ATIVO"))
             status_lbl.configure(fg=GREEN)
-            btn_toggle.configure(
-                text=_tr("Desativar Coletor"),
-                bg=RED,
-                activebackground="#DC2626",
-                fg="#FFFFFF",
-                state="normal",
-                cursor="hand2",
-            )
         else:
             status_var.set("● COLETOR DESATIVADO")
             status_lbl.configure(fg=AMBER)
-            btn_toggle.configure(
-                text="Ativar Coletor",
-                bg=GREEN,
-                activebackground="#16A34A",
-                fg="#FFFFFF",
-                state="normal",
-                cursor="hand2",
-            )
 
-    def toggle() -> None:
+    def toggle(_evt=None) -> None:
         global RECORDING_ENABLED
         if UPDATE_REQUIRED:
             return
@@ -1434,26 +1596,12 @@ def run_gui() -> None:
                 MAIN_LOOP,
             )
 
-    btn_row = tk.Frame(status_card, bg=CARD)
-    btn_row.pack(fill="x", padx=14, pady=(4, 12))
+    switch_cv.bind("<Button-1>", toggle)
+    _draw_switch()
 
-    btn_toggle = tk.Button(
-        btn_row,
-        text="Desativar Coletor",
-        command=toggle,
-        font=(UI_FONT, 10, "bold"),
-        fg="#FFFFFF",
-        bg=RED,
-        activebackground="#DC2626",
-        activeforeground="#FFFFFF",
-        relief="flat",
-        pady=7,
-        cursor="hand2",
-    )
-    btn_toggle.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
+    # Right: Open BESTLAPS CTA button
     tk.Button(
-        btn_row,
+        status_main_row,
         text="🌐 Abrir BESTLAPS ↗",
         command=lambda: webbrowser.open("https://bestlaps.vercel.app/"),
         font=(UI_FONT, 9, "bold"),
@@ -1463,9 +1611,51 @@ def run_gui() -> None:
         activeforeground="#FFFFFF",
         relief="flat",
         padx=14,
-        pady=7,
+        pady=6,
         cursor="hand2",
     ).pack(side="right")
+
+    # Bottom Preferences Strip inside Status Card (Windows Startup + System Tray)
+    tk.Frame(status_card, bg=BORDER, height=1).pack(fill="x", padx=14)
+    prefs_row = tk.Frame(status_card, bg=CARD)
+    prefs_row.pack(fill="x", padx=12, pady=(6, 8))
+
+    def _on_toggle_startup() -> None:
+        ok = _set_windows_startup(startup_var.get())
+        if not ok:
+            startup_var.set(_is_windows_startup_enabled())
+
+    def _on_toggle_tray() -> None:
+        _prefs["minimize_to_tray"] = bool(tray_var.get())
+        _save_collector_prefs(_prefs)
+
+    tk.Checkbutton(
+        prefs_row,
+        text="Iniciar com o Windows",
+        variable=startup_var,
+        command=_on_toggle_startup,
+        font=(UI_FONT, 8),
+        fg="#CBD5E1",
+        bg=CARD,
+        activebackground=CARD,
+        activeforeground="#FFFFFF",
+        selectcolor="#0D0D10",
+        cursor="hand2",
+    ).pack(side="left", padx=(0, 14))
+
+    tk.Checkbutton(
+        prefs_row,
+        text="Minimizar para a bandeja (2º plano)",
+        variable=tray_var,
+        command=_on_toggle_tray,
+        font=(UI_FONT, 8),
+        fg="#CBD5E1",
+        bg=CARD,
+        activebackground=CARD,
+        activeforeground="#FFFFFF",
+        selectcolor="#0D0D10",
+        cursor="hand2",
+    ).pack(side="left")
 
     # ── Supported Simulators (Game Covers) ───────────────────────────────────
     tk.Label(
