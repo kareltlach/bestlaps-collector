@@ -1539,6 +1539,7 @@ def run_gui() -> None:
         switch_cv.create_rectangle(14, 2, 38, 26, fill=track_col, outline="")
         # Knob
         switch_cv.create_oval(knob_x - 10, 4, knob_x + 10, 24, fill=knob_col, outline="")
+        switch_cv.update_idletasks()
 
     status_text_col = tk.Frame(switch_wrap, bg=CARD)
     status_text_col.pack(side="left")
@@ -1597,7 +1598,9 @@ def run_gui() -> None:
             )
 
     switch_cv.bind("<Button-1>", toggle)
-    _draw_switch()
+    status_lbl.bind("<Button-1>", toggle)
+    status_lbl.configure(cursor="hand2")
+    apply_ui_state()
 
     # Right: Open BESTLAPS CTA button
     tk.Button(
@@ -1963,7 +1966,7 @@ def run_gui() -> None:
     if current_lang[0] == "en":
         root.after(150, lambda: _apply_widget_tree_lang(root, "en"))
 
-    last_ui_state = [RECORDING_ENABLED]
+    last_ui_state = [None]
     last_active_card = [("", "")]
     proc_check_counter = [0]
     detected_proc_game = [""]
