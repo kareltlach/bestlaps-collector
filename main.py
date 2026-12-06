@@ -40,6 +40,21 @@ ACC_CONNECTED = False
 ACC_IN_TRACK = False
 ACTIVE_GAME = ""
 OVERLAY_PROCS: list = []
+PHYSICAL_MANAGER: Any = None
+
+
+def _get_physical_manager() -> Any:
+    global PHYSICAL_MANAGER
+    if PHYSICAL_MANAGER is None:
+        try:
+            from physical_telemetry import PhysicalTelemetryManager
+
+            PHYSICAL_MANAGER = PhysicalTelemetryManager(broadcast)
+            PHYSICAL_MANAGER.start()
+        except Exception as exc:
+            print(f"[PHYSICAL] Init skipped: {exc}")
+            return None
+    return PHYSICAL_MANAGER
 
 
 def load_saved_laps(recorder: LapRecorder) -> list:
@@ -150,6 +165,15 @@ async def ws_handler(websocket: Any) -> None:
                             except Exception:
                                 pass
                         await broadcast({"type": "laps_deleted", "ids": list(ids_to_delete)})
+                elif str(cmd.get("type", "")).startswith("phys_"):
+                    mgr = _get_physical_manager()
+                    if mgr is not None:
+                        resp = await mgr.handle_ipc_command(cmd)
+                        await websocket.send(json.dumps(resp))
+                    else:
+                        await websocket.send(
+                            json.dumps({"type": "phys_ack", "ok": False, "error": "Physical telemetry engine unavailable"})
+                        )
                 elif cmd.get("type") == "open_overlay":
                     overlay_url = str(cmd.get("url") or "").strip()
                     low_url = overlay_url.lower()
