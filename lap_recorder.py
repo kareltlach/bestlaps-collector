@@ -715,15 +715,28 @@ class LapRecorder:
             pass
 
     def _detect_input_device_hw(self, sorted_points: list) -> str:
-        """Detect Volante / Controle / Mouse / Teclado using real-time hardware activity
-        recorded during the lap, falling back to Windows XInput/WinMM + signal heuristics."""
-        # 0. Real-time hardware activity captured during the actual lap (100% authoritative)
+        """Detect Volante / Controle / Mouse / Teclado using the active peripheral used
+        when the pilot finishes the lap, falling back to lap hardware hits + heuristics."""
+        # 0. Active real-time peripheral when completing the lap (100% authoritative)
+        if self._active_realtime_device in ("Volante", "Controle", "Teclado", "Mouse"):
+            detected = self._active_realtime_device
+            self._hw_wheel_hits = 0
+            self._hw_pad_hits = 0
+            self._hw_kb_hits = 0
+            return detected
+
+        # 1. Real-time hardware activity captured during this lap
         if self._hw_wheel_hits > 0 or self._hw_pad_hits > 0 or self._hw_kb_hits > 0:
-            if self._hw_wheel_hits >= self._hw_pad_hits and self._hw_wheel_hits >= self._hw_kb_hits and self._hw_wheel_hits > 0:
-                return "Volante"
-            if self._hw_pad_hits > self._hw_kb_hits:
-                return "Controle"
-            return "Teclado"
+            if self._hw_wheel_hits >= self._hw_pad_hits and self._hw_wheel_hits > 0:
+                detected = "Volante"
+            elif self._hw_pad_hits > 0:
+                detected = "Controle"
+            else:
+                detected = "Teclado"
+            self._hw_wheel_hits = 0
+            self._hw_pad_hits = 0
+            self._hw_kb_hits = 0
+            return detected
 
         has_wheel = False
         has_gamepad = False
