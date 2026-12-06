@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from .brand_plugins import list_brand_plugins, parse_telematics_payload
 from .discovery_ota import AutoDiscoveryService, OtaConfigStore
 from .edge_math import EdgeFilterAndMath, RuleAnomalyEngine, VehicleStateMachine
 from .fueltech_collector import CalibrationCurve, FuelTechCollector
@@ -205,6 +206,7 @@ class PhysicalTelemetryManager:
             "vehicle_profile": self.vehicle_profile.value,
             "session_id": self.session_id,
             "discovered_devices": [d.to_dict() for d in self.discovery.scan_all()],
+            "brand_plugins": list_brand_plugins(),
             "ota_configs": self.ota.list_configs(),
             "fueltech": self.fueltech.get_status(),
             "vbox": self.vbox.get_status(),
@@ -299,5 +301,11 @@ class PhysicalTelemetryManager:
                 car_name=str(msg.get("car_name", "Veículo Físico")),
             )
             return {"type": "phys_lap_imported", "lap": lap}
+
+        if cmd == "phys_parse_telematics":
+            vendor = str(msg.get("vendor", "teltonika"))
+            raw_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            parsed = parse_telematics_payload(vendor, raw_payload)
+            return {"type": "phys_telematics_parsed", "vendor": vendor, "channels": parsed}
 
         return {"type": "phys_ack", "cmd": cmd, "ok": False, "error": "Unknown physical telemetry command"}

@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 from typing import Any, Dict, List
 
-from .vbox_collector import VBO_COLUMN_ALIASES
+from .vbox_collector import VBO_COLUMN_ALIASES, haversine_m
 
 
 def _normalize_col(raw: str) -> str:
@@ -47,15 +48,75 @@ def parse_universal_log_to_lap(
     track_name: str = "Pista Real Importada",
     car_name: str = "Veículo Físico",
 ) -> Dict[str, Any]:
-    """Parses .vbo / .ftlog / .csv into a BESTLAPS LapData-compatible dictionary."""
+    """Parses .vbo / .gpx / .nmea / .ftlog / .csv into a BESTLAPS LapData-compatible dictionary."""
     ext = filename.lower().split(".")[-1] if "." in filename else ""
-    fmt = source_format if source_format != "auto" else ("vbo" if ext == "vbo" else "csv")
+    if source_format != "auto":
+        fmt = source_format
+    elif ext in ("vbo", "gpx", "nmea"):
+        fmt = ext
+    else:
+        fmt = "csv"
 
     points: List[Dict[str, float]] = []
     cum_dist = 0.0
     lap_time_s = 0.0
 
-    if fmt == "vbo":
+    if fmt == "gpx":
+        trkpts = re.findall(r'<trkpt[^>]*lat="([^"]+)"[^>]*lon="([^"]+)"', content)
+        prev_ll = None
+        for lat_s, lon_s in trkpts:
+            try:
+                lat, lon = float(lat_s), float(lon_s)
+            except ValueError:
+                continue
+            step_m = haversine_m(prev_ll[0], prev_ll[1], lat, lon) if prev_ll else 0.0
+            prev_ll = (lat, lon)
+            cum_dist += step_m
+            lap_time_s += 0.1
+            spd_kmh = min(360.0, (step_m / 0.1) * 3.6) if step_m > 0 else 0.0
+            points.append(
+                {
+                    "distanceMeters": round(cum_dist, 2),
+                    "timeSec": round(lap_time_s, 3),
+                    "speedKmh": round(spd_kmh, 1),
+                    "rpm": 0.0,
+                    "throttle": 0.0,
+                    "brake": 0.0,
+                    "gear": 1,
+                    "latG": 0.0,
+                    "longG": 0.0,
+                    "steering": 0.0,
+                }
+            )
+    elif fmt == "nmea":
+        for line in content.splitlines():
+            if not (line.startswith("$GPRMC") or line.startswith("$GNRMC")):
+                continue
+            parts = line.split(",")
+            if len(parts) < 8 or parts[2] != "A":
+                continue
+            try:
+                knots = float(parts[7]) if parts[7] else 0.0
+            except ValueError:
+                knots = 0.0
+            spd_kmh = knots * 1.852
+            cum_dist += (spd_kmh / 3.6) * 0.1
+            lap_time_s += 0.1
+            points.append(
+                {
+                    "distanceMeters": round(cum_dist, 2),
+                    "timeSec": round(lap_time_s, 3),
+                    "speedKmh": round(spd_kmh, 1),
+                    "rpm": 0.0,
+                    "throttle": 0.0,
+                    "brake": 0.0,
+                    "gear": 1,
+                    "latG": 0.0,
+                    "longG": 0.0,
+                    "steering": 0.0,
+                }
+            )
+    elif fmt == "vbo":
         section = ""
         cols: List[str] = []
         for line in content.splitlines():
