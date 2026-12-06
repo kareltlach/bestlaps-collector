@@ -1150,6 +1150,21 @@ def run_gui() -> None:
         if not getattr(sys, "frozen", False):
             webbrowser.open(url)
             return
+
+        # Ask explicit user confirmation before overwriting current executable
+        from tkinter import messagebox
+        ok = messagebox.askyesno(
+            "Atualizar BESTLAPS Collector",
+            f"Uma nova versão está disponível!\n\n"
+            f"Versão atual: v{COLLECTOR_VERSION}\n"
+            f"O coletor será baixado diretamente da plataforma BESTLAPS, "
+            f"substituirá este executável automaticamente e será reiniciado.\n\n"
+            f"Deseja atualizar agora?",
+            parent=root,
+        )
+        if not ok:
+            return
+
         update_btn.configure(state="disabled")
         update_btn_var.set("Baixando... 0%")
 
@@ -1157,17 +1172,26 @@ def run_gui() -> None:
             import urllib.request
             import subprocess
             import tempfile
+            import time as _t
             try:
                 exe_path = os.path.abspath(sys.executable)
                 exe_dir = os.path.dirname(exe_path) or tempfile.gettempdir()
-                # Download into %TEMP% first so protected folders / OneDrive never throw PermissionError
-                new_exe = os.path.join(tempfile.gettempdir(), "BestLapCollector_new.exe")
+                cur_pid = os.getpid()
+                # Download into %TEMP% first with cache-buster so CDN never serves stale exe
+                new_exe = os.path.join(tempfile.gettempdir(), f"BestLapCollector_update_{cur_pid}.exe")
+                dl_url = f"{url}{'&' if '?' in url else '?'}t={int(_t.time())}"
                 import ssl
-                req = urllib.request.Request(url, headers={"User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}"})
+                req = urllib.request.Request(
+                    dl_url,
+                    headers={
+                        "User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}",
+                        "Cache-Control": "no-cache",
+                    },
+                )
                 try:
-                    resp_ctx = urllib.request.urlopen(req, timeout=30)
+                    resp_ctx = urllib.request.urlopen(req, timeout=45)
                 except Exception:
-                    resp_ctx = urllib.request.urlopen(req, timeout=30, context=ssl._create_unverified_context())
+                    resp_ctx = urllib.request.urlopen(req, timeout=45, context=ssl._create_unverified_context())
                 with resp_ctx as resp:
                     total = int(resp.headers.get("Content-Length") or 0)
                     downloaded = 0
@@ -1181,43 +1205,73 @@ def run_gui() -> None:
                             if total > 0:
                                 pct = min(100, int(downloaded * 100 / total))
                                 root.after(0, lambda p=pct: update_btn_var.set(f"Baixando... {p}%"))
+
                 # Validate downloaded PE executable before replacing current .exe
                 with open(new_exe, "rb") as chk_f:
                     magic = chk_f.read(2)
-                if magic != b"MZ" or os.path.getsize(new_exe) < 1_000_000:
-                    raise RuntimeError("Download incompleto ou inválido")
-                # Create hidden batch script with UTF-8 codepage (chcp 65001) so accented paths work,
-                # retry loop until old exe exits, move/copy into exact same path, relaunch, and self-delete.
-                bat_path = os.path.join(tempfile.gettempdir(), "bestlaps_updater.bat")
-                bat_content = (
-                    "@echo off\r\n"
-                    "chcp 65001 >nul\r\n"
-                    "setlocal\r\n"
-                    "set PYINSTALLER_RESET_ENVIRONMENT=1\r\n"
-                    "set _MEIPASS=\r\n"
-                    "set _MEIPASS2=\r\n"
-                    "set TCL_LIBRARY=\r\n"
-                    "set TK_LIBRARY=\r\n"
-                    "set PYTHONHOME=\r\n"
-                    "set PYTHONPATH=\r\n"
-                    "set /a tries=0\r\n"
-                    ":retry\r\n"
-                    "timeout /t 1 /nobreak >nul\r\n"
-                    f'del /F /Q "{exe_path}" >nul 2>&1\r\n'
-                    f'if exist "{exe_path}" (\r\n'
-                    "  set /a tries+=1\r\n"
-                    "  if %tries% LSS 30 goto retry\r\n"
-                    ")\r\n"
-                    f'move /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
-                    f'if not exist "{exe_path}" copy /Y "{new_exe}" "{exe_path}" >nul 2>&1\r\n'
-                    "timeout /t 1 /nobreak >nul\r\n"
-                    f'if exist "{exe_path}" start "" /D "{exe_dir}" "{exe_path}"\r\n'
-                    f'del /F /Q "{new_exe}" >nul 2>&1\r\n'
-                    'del /F /Q "%~f0" >nul 2>&1\r\n'
-                )
-                with open(bat_path, "w", encoding="utf-8") as bf:
-                    bf.write(bat_content)
-                root.after(0, lambda: update_btn_var.set("Reiniciando..."))
+                if magic != b"MZ" or os.path.getsize(new_exe) < 5_000_000:
+                    raise RuntimeError("Download incompleto ou arquivo inválido")
+
+                # Check if destination folder is writable; if protected (e.g. Program Files), request UAC elevation
+                needs_elevation = False
+                try:
+                    probe = os.path.join(exe_dir, f".bestlaps_write_test_{cur_pid}")
+                    with open(probe, "wb") as pf:
+                        pf.write(b"1")
+                    os.remove(probe)
+                except Exception:
+                    needs_elevation = True
+
+                # Atomic PowerShell updater: waits exact PID, retries overwrite (antivirus-safe), cleans PyInstaller env, relaunches
+                ps1_path = os.path.join(tempfile.gettempdir(), f"bestlaps_updater_{cur_pid}.ps1")
+                ps1_content = f'''$ErrorActionPreference = "SilentlyContinue"
+$oldPid = {cur_pid}
+$src = "{new_exe}"
+$dst = "{exe_path}"
+$dir = "{exe_dir}"
+
+try {{ Wait-Process -Id $oldPid -Timeout 20 }} catch {{}}
+Start-Sleep -Milliseconds 400
+
+$replaced = $false
+for ($i = 0; $i -lt 30; $i++) {{
+  try {{
+    if (Test-Path $dst) {{ Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }}
+    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+    if (Test-Path $dst) {{ $replaced = $true; break }}
+  }} catch {{
+    try {{
+      Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+      if (Test-Path $dst) {{ $replaced = $true; break }}
+    }} catch {{}}
+  }}
+  Start-Sleep -Milliseconds 400
+}}
+
+$env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+Remove-Item Env:_MEIPASS -ErrorAction SilentlyContinue
+Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
+Remove-Item Env:TCL_LIBRARY -ErrorAction SilentlyContinue
+Remove-Item Env:TK_LIBRARY -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+if ($env:PATH) {{
+  $env:PATH = ($env:PATH -split ';' | Where-Object {{ $_ -notlike '*_MEI*' }}) -join ';'
+}}
+
+if ($replaced -and (Test-Path $dst)) {{
+  Start-Process -FilePath $dst -WorkingDirectory $dir
+}} elseif (Test-Path $src) {{
+  Start-Process -FilePath $src -WorkingDirectory $dir
+}}
+
+Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+'''
+                with open(ps1_path, "w", encoding="utf-8-sig") as pf:
+                    pf.write(ps1_content)
+
+                root.after(0, lambda: update_btn_var.set("Instalando e reiniciando..."))
                 clean_env = {
                     k: v
                     for k, v in os.environ.items()
@@ -1228,13 +1282,27 @@ def run_gui() -> None:
                     clean_env["PATH"] = os.pathsep.join(
                         p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
                     )
-                subprocess.Popen(
-                    ["cmd", "/c", bat_path],
-                    env=clean_env,
-                    creationflags=(0x08000000 | 0x00000008) if os.name == "nt" else 0,
-                    close_fds=True,
-                )
-                root.after(250, root.destroy)
+
+                ps_args = f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"'
+                if needs_elevation and os.name == "nt":
+                    import ctypes
+                    ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", ps_args, None, 0)
+                else:
+                    subprocess.Popen(
+                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
+                        env=clean_env,
+                        creationflags=(0x08000000 | 0x00000008) if os.name == "nt" else 0,
+                        close_fds=True,
+                    )
+
+                def _hard_exit() -> None:
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+                    os._exit(0)
+
+                root.after(200, _hard_exit)
             except Exception:
                 # Fallback: open download URL in browser
                 root.after(0, lambda: (
