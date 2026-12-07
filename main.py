@@ -29,8 +29,8 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.9.14"
-VERSION_CHECK_URL = "https://bestlaps.vercel.app/downloads/collector-version.json"
+COLLECTOR_VERSION = "2.11.0"
+VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = True
 AUTH_AUTHENTICATED = False
@@ -75,7 +75,7 @@ def _is_allowed_origin(origin: str) -> bool:
         # Local native overlay / non-browser local client
         return True
     o = origin.strip().lower().rstrip("/")
-    if o == "https://bestlaps.vercel.app":
+    if o in ("https://bestlaps.pro", "https://www.bestlaps.pro", "https://bestlaps.vercel.app"):
         return True
     if o.startswith("http://localhost:") or o == "http://localhost":
         return True
@@ -177,7 +177,7 @@ async def ws_handler(websocket: Any) -> None:
                 elif cmd.get("type") == "open_overlay":
                     overlay_url = str(cmd.get("url") or "").strip()
                     low_url = overlay_url.lower()
-                    if low_url.startswith(("https://bestlaps.vercel.app/", "http://localhost:", "http://127.0.0.1:")):
+                    if low_url.startswith(("https://bestlaps.pro/", "https://bestlaps.vercel.app/", "http://localhost:", "http://127.0.0.1:")):
                         import subprocess
                         ox = int(cmd.get("x", 80))
                         oy = int(cmd.get("y", 80))
@@ -1034,7 +1034,7 @@ def run_gui() -> None:
     login_glass_btn = create_rounded_glass_button(
         right_center,
         text_var=auth_btn_var,
-        command=lambda: webbrowser.open("https://bestlaps.vercel.app/?login=1"),
+        command=lambda: webbrowser.open("https://bestlaps.pro/?login=1"),
         bg_hex=RED,
         hover_hex="#F87171",
         border_hex="#FCA5A5",
@@ -1146,7 +1146,7 @@ def run_gui() -> None:
     ).pack(anchor="w", pady=(2, 0))
 
     def _start_self_update() -> None:
-        url = update_info.get("url") or "https://bestlaps.vercel.app/downloads/BestLapCollector.exe"
+        url = update_info.get("url") or "https://bestlaps.pro/downloads/BestLapCollector.exe"
         if not getattr(sys, "frozen", False):
             webbrowser.open(url)
             return
@@ -1376,7 +1376,7 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
         try:
             data = _fetch_version_json()
             remote_ver = str(data.get("version") or "").strip()
-            dl_url = str(data.get("downloadUrl") or "https://bestlaps.vercel.app/downloads/BestLapCollector.exe").strip()
+            dl_url = str(data.get("downloadUrl") or "https://bestlaps.pro/downloads/BestLapCollector.exe").strip()
             notes = str(data.get("notes") or "Melhorias de desempenho e compatibilidade.").strip()
             if remote_ver and _parse_semver(remote_ver) > _parse_semver(COLLECTOR_VERSION):
                 update_info["version"] = remote_ver
@@ -1699,7 +1699,7 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
     tk.Button(
         status_main_row,
         text="🌐 Abrir BESTLAPS ↗",
-        command=lambda: webbrowser.open("https://bestlaps.vercel.app/"),
+        command=lambda: webbrowser.open("https://bestlaps.pro/"),
         font=(UI_FONT, 9, "bold"),
         fg=CYAN,
         bg="#10252C",
