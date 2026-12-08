@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from acc_reader import ACCSnapshot
 from hd_recorder import HdLapRecorder
+from incident_detector import IncidentDetector
 
 
 def _clean_str(val: str) -> str:
@@ -91,6 +92,7 @@ class LapRecorder:
         self._pit_box_point: Optional[Dict[str, float]] = None
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
         self._hd_recorder = HdLapRecorder(target_hz=200)
+        self._incident_detector = IncidentDetector()
         self._last_recorded_frame_sig: Optional[tuple] = None
         # Real-time hardware input activity counters (reset every lap)
         self._hw_kb_hits: int = 0
@@ -161,6 +163,7 @@ class LapRecorder:
         self._hw_wheel_hits = 0
         self._active_realtime_device = None
         self._hd_recorder.reset()
+        self._incident_detector.reset_lap()
         self._rally_max_norm = 0.0
         self._rally_frozen_ticks = 0
         self._rally_start_ts = None
@@ -286,6 +289,30 @@ class LapRecorder:
         coord_x = float(g.carCoordinates[car_idx][0])
         coord_y = float(g.carCoordinates[car_idx][1])
         coord_z = float(g.carCoordinates[car_idx][2])
+
+        # Auto-Steward 60Hz incident & cleanliness tracking
+        if status == 2 and not is_in_pit:
+            try:
+                dmg_arr = getattr(p, "carDamage", None)
+                dmg_total = sum(float(dmg_arr[i]) for i in range(5)) if dmg_arr is not None else None
+            except Exception:
+                dmg_total = None
+            try:
+                g_lat = float(p.accG[0])
+                g_lon = float(p.accG[2])
+            except Exception:
+                g_lat, g_lon = 0.0, 0.0
+            self._incident_detector.update(
+                {
+                    "splinePos": norm_pos,
+                    "speedKmh": float(p.speedKmh),
+                    "gLat": g_lat,
+                    "gLon": g_lon,
+                    "isValidLap": bool(g.isValidLap),
+                    "carDamageTotal": dmg_total,
+                    "nativeIncidentCount": getattr(snap, "native_incident_count", None),
+                }
+            )
 
         gear = convert_acc_gear(int(p.gear))
         steer_deg = float(p.steerAngle) * (180.0 / math.pi)
@@ -964,6 +991,8 @@ class LapRecorder:
 
         # Detect input device (Volante / Controle / Mouse / Teclado) using real Windows hardware APIs + telemetry fallback
         input_device = self._detect_input_device_hw(sorted_points)
+        steward_summary = self._incident_detector.get_summary()
+        race_pos = int(getattr(g, "position", 0) or 0)
 
         lap_data = {
             "id": str(uuid.uuid4()),
@@ -971,6 +1000,10 @@ class LapRecorder:
             "sessionType": map_session_type(getattr(g, "session", -1)) or None,
             "inputDevice": input_device,
             "lapNumber": int(g.completedLaps),
+            "racePosition": race_pos if race_pos > 0 else None,
+            "incidentsCount": steward_summary["incidentsCount"],
+            "incidentsLog": steward_summary["incidentsLog"],
+            "cleanlinessScore": steward_summary["cleanlinessScore"],
             "track": track,
             "car": car,
             "trackLength": round(track_length, 2),
