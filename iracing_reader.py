@@ -434,6 +434,23 @@ class iRacingSharedMemoryReader:
             graphics.carCoordinates[0][1] = self._get_var(buf, "Alt", 0.0)
             graphics.carCoordinates[0][2] = wz
 
+            # Real GPS (WGS84) of the car, rebuilt from the fixed track origin + world X/Z so it is gap-free
+            # (includes the 60Hz dead-reckoning fallback). Recorded on every telemetry point as lat/lon/alt.
+            try:
+                if self._origin_lat is not None and self._origin_lon is not None:
+                    cos_o = max(1e-6, math.cos(math.radians(self._origin_lat)))
+                    graphics.gpsLat = float(self._origin_lat - wz / 111320.0)
+                    graphics.gpsLon = float(self._origin_lon + wx / (111320.0 * cos_o))
+                    graphics.gpsAlt = float(self._get_var(buf, "Alt", 0.0))
+                else:
+                    graphics.gpsLat = 0.0
+                    graphics.gpsLon = 0.0
+                    graphics.gpsAlt = 0.0
+            except Exception:
+                graphics.gpsLat = 0.0
+                graphics.gpsLon = 0.0
+                graphics.gpsAlt = 0.0
+
             # Static track & car info (supports ALL iRacing tracks and cars dynamically)
             static.smVersion = "iRacing"
             static.track = self._track_name[:32]

@@ -342,6 +342,18 @@ class LapRecorder:
             "fuel": fuel_level,              # litres remaining
         }
 
+        # Real GPS (WGS84) per telemetry point when the simulator provides it (iRacing). Lets the Studio draw the
+        # driver's exact line on the real satellite map without any name lookup or alignment guess.
+        try:
+            gps_lat = float(getattr(g, "gpsLat", 0.0) or 0.0)
+            gps_lon = float(getattr(g, "gpsLon", 0.0) or 0.0)
+            if (abs(gps_lat) > 1e-6 or abs(gps_lon) > 1e-6) and abs(gps_lat) <= 90.0 and abs(gps_lon) <= 180.0:
+                live_point["lat"] = round(gps_lat, 7)
+                live_point["lon"] = round(gps_lon, 7)
+                live_point["alt"] = round(float(getattr(g, "gpsAlt", 0.0) or 0.0), 2)
+        except Exception:
+            pass
+
         # --- MoTeC HD Engineering channels (Phase 1, 100% additive) ---
         try:
             susp = getattr(p, "suspensionTravel", None)

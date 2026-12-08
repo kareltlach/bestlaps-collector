@@ -537,6 +537,21 @@ class ACEVOSharedMemoryReader:
                 gfx.carCoordinates[i][1] = evo_g.car_coordinates[i][1]
                 gfx.carCoordinates[i][2] = evo_g.car_coordinates[i][2]
 
+            # Real WGS84 GPS per point when AC EVO static page provides track latitude/longitude
+            try:
+                if evo_s is not None and (abs(float(evo_s.latitude)) > 1e-6 or abs(float(evo_s.longitude)) > 1e-6):
+                    o_lat = float(evo_s.latitude)
+                    o_lon = float(evo_s.longitude)
+                    cos_o = max(1e-6, math.cos(math.radians(o_lat)))
+                    wx = float(evo_g.car_coordinates[0][0])
+                    wy = float(evo_g.car_coordinates[0][1])
+                    wz = float(evo_g.car_coordinates[0][2])
+                    gfx.gpsLat = float(o_lat - wz / 111320.0)
+                    gfx.gpsLon = float(o_lon + wx / (111320.0 * cos_o))
+                    gfx.gpsAlt = wy
+            except Exception:
+                pass
+
             # Fill any missing physics fields from graphics/static
             if phys.brakeBias == 0.0 and evo_g.electronics.brake_bias > 0.0:
                 phys.brakeBias = float(evo_g.electronics.brake_bias)
