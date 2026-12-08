@@ -387,6 +387,7 @@ class iRacingSharedMemoryReader:
             if surf == 0:
                 self._lap_invalidated = True
             graphics.isValidLap = 0 if self._lap_invalidated else 1
+            graphics.position = max(0, int(self._get_var(buf, "PlayerCarPosition", 0.0)))
 
             # World X/Z coordinates from iRacing GPS Lat/Lon projected to local meters,
             # with 60Hz dead-reckoning fallback (Speed + YawNorth) if Lat/Lon ever stalls while moving!
@@ -458,7 +459,12 @@ class iRacingSharedMemoryReader:
             static.trackSPlineLength = self._track_length
             static.maxRpm = self._max_rpm
 
-            return ACCSnapshot(physics=physics, graphics=graphics, static=static)
+            return ACCSnapshot(
+                physics=physics,
+                graphics=graphics,
+                static=static,
+                native_incident_count=inc,
+            )
         except Exception:
             self.close()
             return None

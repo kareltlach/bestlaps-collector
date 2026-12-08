@@ -47,6 +47,7 @@ class ACCSnapshot:
     physics: SPageFilePhysics
     graphics: SPageFileGraphic
     static: SPageFileStatic
+    native_incident_count: Optional[int] = None
 
 
 class _Win32SharedMem:
