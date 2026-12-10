@@ -760,6 +760,8 @@ class LMUSharedMemoryReader:
         scoring_track_name: str,
         game_phase: int,
         in_realtime: bool,
+        nearest_opponent_id: Optional[str] = None,
+        nearest_opponent_distance_m: Optional[float] = None,
     ):
         from acc_reader import ACCSnapshot
 
@@ -904,7 +906,13 @@ class LMUSharedMemoryReader:
         s.maxRpm = max_rpm
         s.maxFuel = float(max(0.0, v.mFuelCapacity))
 
-        return ACCSnapshot(physics=p, graphics=g, static=s)
+        return ACCSnapshot(
+            physics=p,
+            graphics=g,
+            static=s,
+            nearest_opponent_id=nearest_opponent_id,
+            nearest_opponent_distance_m=nearest_opponent_distance_m,
+        )
 
     def _read_native(self):
         """Read from native LMU Shared Memory (LMU_Data)."""
@@ -1000,6 +1008,28 @@ class LMUSharedMemoryReader:
                 self._native_last_et = cur_et
                 self._native_stale_ticks = 0
 
+            # Calcula oponente mais próximo em 3D (metros) a partir do scoring do LMU
+            nearest_opp_id: Optional[str] = None
+            nearest_opp_dist: Optional[float] = None
+            try:
+                px, py, pz = float(v.mPos.x), float(v.mPos.y), float(v.mPos.z)
+                min_d = float("inf")
+                for i in range(s_num):
+                    sv = scoring_block.vehScoringInfo[i]
+                    if bool(sv.mIsPlayer) or int(sv.mID) == int(v.mID):
+                        continue
+                    ox, oy, oz = float(sv.mPos.x), float(sv.mPos.y), float(sv.mPos.z)
+                    if ox == 0.0 and oy == 0.0 and oz == 0.0:
+                        continue
+                    d = math.sqrt((px - ox) ** 2 + (py - oy) ** 2 + (pz - oz) ** 2)
+                    if d < min_d:
+                        min_d = d
+                        nearest_opp_id = f"lmu_{int(sv.mID)}"
+                if math.isfinite(min_d):
+                    nearest_opp_dist = round(min_d, 2)
+            except Exception:
+                pass
+
             return self._build_snapshot(
                 v,
                 v.mWheel,
@@ -1019,6 +1049,8 @@ class LMUSharedMemoryReader:
                 scoring_track_name=scoring_track_name,
                 game_phase=game_phase,
                 in_realtime=in_realtime,
+                nearest_opponent_id=nearest_opp_id,
+                nearest_opponent_distance_m=nearest_opp_dist,
             )
         except Exception:
             self._close_native()

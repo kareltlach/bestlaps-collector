@@ -48,6 +48,9 @@ class ACCSnapshot:
     graphics: SPageFileGraphic
     static: SPageFileStatic
     native_incident_count: Optional[int] = None
+    nearest_opponent_id: Optional[str] = None
+    nearest_opponent_distance_m: Optional[float] = None
+    native_collision_flag: bool = False
 
 
 class _Win32SharedMem:

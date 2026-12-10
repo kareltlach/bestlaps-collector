@@ -20,6 +20,12 @@ from typing import Any, Dict, List, Optional
 from acc_reader import ACCSnapshot
 from hd_recorder import HdLapRecorder
 from incident_detector import IncidentDetector
+from tournament_collision import (
+    TournamentCollisionConfig,
+    TournamentCollisionDetector,
+    normalize_acc_snapshot,
+)
+from tournament_dispatcher import TournamentEventDispatcher
 
 
 def _clean_str(val: str) -> str:
@@ -93,6 +99,14 @@ class LapRecorder:
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
         self._hd_recorder = HdLapRecorder(target_hz=200)
         self._incident_detector = IncidentDetector()
+        # Universal Tournament Collision & Clean-Race Scoring Engine (desacoplado, non-blocking)
+        t_cfg = TournamentCollisionConfig.from_env()
+        if not t_cfg.spool_file:
+            local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            t_cfg.spool_file = os.path.join(local_app, "BESTLAPS", "tournament_events_spool.jsonl")
+        self._tournament_detector = TournamentCollisionDetector(t_cfg)
+        self._tournament_dispatcher = TournamentEventDispatcher(t_cfg, auto_start=t_cfg.enabled)
+        self._tournament_session_id: str = f"sess_{int(time.time())}"
         self._last_recorded_frame_sig: Optional[tuple] = None
         # Real-time hardware input activity counters (reset every lap)
         self._hw_kb_hits: int = 0
@@ -313,6 +327,18 @@ class LapRecorder:
                     "nativeIncidentCount": getattr(snap, "native_incident_count", None),
                 }
             )
+            # Detecção universal de colisão carro-a-carro para Torneios (O(1), non-blocking)
+            try:
+                t_snap = normalize_acc_snapshot(
+                    snap,
+                    sim_name=self._cached_game,
+                    session_id=self._tournament_session_id,
+                )
+                collision_ev = self._tournament_detector.update(t_snap)
+                if collision_ev is not None:
+                    self._tournament_dispatcher.enqueue(collision_ev)
+            except Exception:
+                pass
 
         gear = convert_acc_gear(int(p.gear))
         steer_deg = float(p.steerAngle) * (180.0 / math.pi)
@@ -992,6 +1018,7 @@ class LapRecorder:
         # Detect input device (Volante / Controle / Mouse / Teclado) using real Windows hardware APIs + telemetry fallback
         input_device = self._detect_input_device_hw(sorted_points)
         steward_summary = self._incident_detector.get_summary()
+        steward_summary["tournamentIntegrity"] = self._tournament_detector.get_lap_integrity_summary()
         race_pos = int(getattr(g, "position", 0) or 0)
 
         lap_data = {
