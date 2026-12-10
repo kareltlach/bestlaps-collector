@@ -900,6 +900,7 @@ class LMUSharedMemoryReader:
         track_name = scoring_track_name or _decode_cstr(bytes(v.mTrackName))
         car_model_native = _decode_cstr(bytes(v.mVehicleModel)) if is_native else ""
         car_name = car_model_native or _decode_cstr(bytes(v.mVehicleName))
+        s.smVersion = "LMU"
         s.track = (track_name or "LMU Track")[:32]
         s.carModel = (car_name or "LMU Car")[:32]
         s.sectorCount = 3
