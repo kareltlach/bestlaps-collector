@@ -298,8 +298,8 @@ class RaceRoomSharedMemoryReader:
             car_name = _decode_str(raw.vehicle_info.name) or "RaceRoom Car"
 
             static.smVersion = "RaceRoom"
-            static.track = track_full
-            static.carModel = car_name
+            static.track = track_full[:32]
+            static.carModel = car_name[:32]
             static.trackSPlineLength = max(0.0, float(raw.layout_length))
             static.maxRpm = int(max(6000.0, float(raw.max_engine_rps) * RPS_TO_RPM))
             static.maxFuel = max(0.0, float(raw.fuel_capacity))
