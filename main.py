@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.13.0"
+COLLECTOR_VERSION = "2.15.0"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = True
@@ -1146,172 +1146,241 @@ def run_gui() -> None:
     ).pack(anchor="w", pady=(2, 0))
 
     def _start_self_update() -> None:
+        from auto_updater import (
+            compute_update_window_geometry,
+            download_to_staging,
+            launch_external_updater,
+            append_updater_log,
+        )
+
         url = update_info.get("url") or "https://bestlaps.pro/downloads/BestLapCollector.exe"
+        remote_ver = str(update_info.get("version") or "nova").strip()
+        expected_sha = str(update_info.get("sha256") or "").strip() or None
+        expected_size = int(update_info.get("sizeBytes") or 0) or None
+        notes_txt = str(update_info.get("notes") or "Melhorias de desempenho, estabilidade e compatibilidade.").strip()
+
         if not getattr(sys, "frozen", False):
             webbrowser.open(url)
             return
 
-        # Ask explicit user confirmation before overwriting current executable
-        from tkinter import messagebox
-        ok = messagebox.askyesno(
-            "Atualizar BESTLAPS Collector",
-            f"Uma nova versão está disponível!\n\n"
-            f"Versão atual: v{COLLECTOR_VERSION}\n"
-            f"O coletor será baixado diretamente da plataforma BESTLAPS, "
-            f"substituirá este executável automaticamente e será reiniciado.\n\n"
-            f"Deseja atualizar agora?",
-            parent=root,
+        # Janela dedicada e responsiva (DPI-aware) para garantir que NENHUM conteúdo seja cortado
+        upd_win = tk.Toplevel(root)
+        upd_win.title(f"Atualização BESTLAPS Collector — v{remote_ver}")
+        upd_win.configure(bg="#09090B")
+        upd_win.transient(root)
+        upd_win.grab_set()
+        upd_win.resizable(True, True)
+
+        try:
+            dpi_scale = float(root.winfo_fpixels("1i")) / 96.0
+        except Exception:
+            dpi_scale = 1.0
+        w, h, min_w, min_h = compute_update_window_geometry(
+            root.winfo_screenwidth(), root.winfo_screenheight(), dpi_scale
         )
-        if not ok:
-            return
+        pos_x = max(20, (root.winfo_screenwidth() - w) // 2)
+        pos_y = max(20, (root.winfo_screenheight() - h) // 2)
+        upd_win.geometry(f"{w}x{h}+{pos_x}+{pos_y}")
+        upd_win.minsize(min_w, min_h)
 
-        update_btn.configure(state="disabled")
-        update_btn_var.set("Baixando... 0%")
+        container = tk.Frame(upd_win, bg="#09090B", padx=22, pady=18)
+        container.pack(fill="both", expand=True)
 
-        def _download_worker() -> None:
-            import urllib.request
-            import subprocess
-            import tempfile
-            import time as _t
+        # Cabeçalho + Badge de versão
+        hdr = tk.Frame(container, bg="#09090B")
+        hdr.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            hdr,
+            text="ATUALIZAÇÃO DO COLETOR BESTLAPS",
+            font=(UI_FONT, 12, "bold"),
+            fg="#F8FAFC",
+            bg="#09090B",
+        ).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text=f"Versão atual: v{COLLECTOR_VERSION}   →   Nova versão: v{remote_ver}",
+            font=(UI_FONT, 10, "bold"),
+            fg="#F59E0B",
+            bg="#09090B",
+        ).pack(anchor="w", pady=(4, 0))
+
+        # Notas da release com scroll (nunca corta texto longo)
+        notes_frame = tk.Frame(container, bg="#111114", highlightbackground="#27272A", highlightthickness=1)
+        notes_frame.pack(fill="both", expand=True, pady=(4, 12))
+        notes_scroll = tk.Scrollbar(notes_frame)
+        notes_scroll.pack(side="right", fill="y")
+        notes_box = tk.Text(
+            notes_frame,
+            height=5,
+            wrap="word",
+            bg="#111114",
+            fg="#CBD5E1",
+            font=(UI_FONT, 9),
+            relief="flat",
+            padx=10,
+            pady=8,
+            yscrollcommand=notes_scroll.set,
+        )
+        notes_box.insert("1.0", notes_txt)
+        notes_box.configure(state="disabled")
+        notes_box.pack(fill="both", expand=True)
+        notes_scroll.configure(command=notes_box.yview)
+
+        # Status + Barra de Progresso Visual (0% -> 100%)
+        status_var = tk.StringVar(value="Pronto para baixar e instalar com verificação SHA-256.")
+        metrics_var = tk.StringVar(value="")
+        tk.Label(
+            container,
+            textvariable=status_var,
+            font=(UI_FONT, 9, "bold"),
+            fg="#E2E8F0",
+            bg="#09090B",
+            anchor="w",
+            wraplength=max(320, w - 60),
+            justify="left",
+        ).pack(fill="x", pady=(0, 6))
+
+        bar_bg = tk.Canvas(container, height=18, bg="#18181B", highlightthickness=1, highlightbackground="#27272A")
+        bar_bg.pack(fill="x", pady=(0, 4))
+        bar_fill = bar_bg.create_rectangle(0, 0, 0, 18, fill="#22C55E", width=0)
+
+        def _set_bar(pct: int, color: str = "#22C55E") -> None:
             try:
-                exe_path = os.path.abspath(sys.executable)
-                exe_dir = os.path.dirname(exe_path) or tempfile.gettempdir()
-                cur_pid = os.getpid()
-                # Download into %TEMP% first with cache-buster so CDN never serves stale exe
-                new_exe = os.path.join(tempfile.gettempdir(), f"BestLapCollector_update_{cur_pid}.exe")
-                dl_url = f"{url}{'&' if '?' in url else '?'}t={int(_t.time())}"
-                import ssl
-                req = urllib.request.Request(
-                    dl_url,
-                    headers={
-                        "User-Agent": f"BestLapCollector/{COLLECTOR_VERSION}",
-                        "Cache-Control": "no-cache",
-                    },
-                )
-                try:
-                    resp_ctx = urllib.request.urlopen(req, timeout=45)
-                except Exception:
-                    resp_ctx = urllib.request.urlopen(req, timeout=45, context=ssl._create_unverified_context())
-                with resp_ctx as resp:
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    downloaded = 0
-                    with open(new_exe, "wb") as out_f:
-                        while True:
-                            chunk = resp.read(65536)
-                            if not chunk:
-                                break
-                            out_f.write(chunk)
-                            downloaded += len(chunk)
-                            if total > 0:
-                                pct = min(100, int(downloaded * 100 / total))
-                                root.after(0, lambda p=pct: update_btn_var.set(f"Baixando... {p}%"))
-
-                # Validate downloaded PE executable before replacing current .exe
-                with open(new_exe, "rb") as chk_f:
-                    magic = chk_f.read(2)
-                if magic != b"MZ" or os.path.getsize(new_exe) < 5_000_000:
-                    raise RuntimeError("Download incompleto ou arquivo inválido")
-
-                # Check if destination folder is writable; if protected (e.g. Program Files), request UAC elevation
-                needs_elevation = False
-                try:
-                    probe = os.path.join(exe_dir, f".bestlaps_write_test_{cur_pid}")
-                    with open(probe, "wb") as pf:
-                        pf.write(b"1")
-                    os.remove(probe)
-                except Exception:
-                    needs_elevation = True
-
-                # Atomic PowerShell updater: waits exact PID, retries overwrite (antivirus-safe), cleans PyInstaller env, relaunches
-                ps1_path = os.path.join(tempfile.gettempdir(), f"bestlaps_updater_{cur_pid}.ps1")
-                ps1_content = f'''$ErrorActionPreference = "SilentlyContinue"
-$oldPid = {cur_pid}
-$src = "{new_exe}"
-$dst = "{exe_path}"
-$dir = "{exe_dir}"
-
-try {{ Wait-Process -Id $oldPid -Timeout 20 }} catch {{}}
-Start-Sleep -Milliseconds 400
-
-$replaced = $false
-for ($i = 0; $i -lt 30; $i++) {{
-  try {{
-    if (Test-Path $dst) {{ Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }}
-    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
-    if (Test-Path $dst) {{ $replaced = $true; break }}
-  }} catch {{
-    try {{
-      Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
-      if (Test-Path $dst) {{ $replaced = $true; break }}
-    }} catch {{}}
-  }}
-  Start-Sleep -Milliseconds 400
-}}
-
-$env:PYINSTALLER_RESET_ENVIRONMENT = "1"
-Remove-Item Env:_MEIPASS -ErrorAction SilentlyContinue
-Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
-Remove-Item Env:TCL_LIBRARY -ErrorAction SilentlyContinue
-Remove-Item Env:TK_LIBRARY -ErrorAction SilentlyContinue
-Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
-Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-if ($env:PATH) {{
-  $env:PATH = ($env:PATH -split ';' | Where-Object {{ $_ -notlike '*_MEI*' }}) -join ';'
-}}
-
-if ($replaced -and (Test-Path $dst)) {{
-  Start-Process -FilePath $dst -WorkingDirectory $dir
-}} elseif (Test-Path $src) {{
-  Start-Process -FilePath $src -WorkingDirectory $dir
-}}
-
-Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-'''
-                with open(ps1_path, "w", encoding="utf-8-sig") as pf:
-                    pf.write(ps1_content)
-
-                root.after(0, lambda: update_btn_var.set("Instalando e reiniciando..."))
-                clean_env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k.upper() not in ("_MEIPASS", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH")
-                }
-                clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-                if "PATH" in clean_env:
-                    clean_env["PATH"] = os.pathsep.join(
-                        p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
-                    )
-
-                ps_args = f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"'
-                if needs_elevation and os.name == "nt":
-                    import ctypes
-                    ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", ps_args, None, 0)
-                else:
-                    subprocess.Popen(
-                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
-                        env=clean_env,
-                        creationflags=(0x08000000 | 0x00000008) if os.name == "nt" else 0,
-                        close_fds=True,
-                    )
-
-                def _hard_exit() -> None:
-                    try:
-                        root.destroy()
-                    except Exception:
-                        pass
-                    os._exit(0)
-
-                root.after(200, _hard_exit)
+                bw = max(1, bar_bg.winfo_width())
+                fw = int(bw * max(0, min(100, pct)) / 100)
+                bar_bg.coords(bar_fill, 0, 0, fw, 18)
+                bar_bg.itemconfig(bar_fill, fill=color)
             except Exception:
-                # Fallback: open download URL in browser
-                root.after(0, lambda: (
-                    update_btn.configure(state="normal"),
-                    update_btn_var.set("⬇ Baixar no Navegador"),
-                    webbrowser.open(url),
-                ))
+                pass
 
-        threading.Thread(target=_download_worker, daemon=True).start()
+        tk.Label(
+            container,
+            textvariable=metrics_var,
+            font=(UI_FONT, 8),
+            fg="#94A3B8",
+            bg="#09090B",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 12))
+
+        # Botões de ação
+        btn_row = tk.Frame(container, bg="#09090B")
+        btn_row.pack(fill="x", side="bottom")
+
+        cancel_btn = tk.Button(
+            btn_row,
+            text="Continuar na Versão Atual",
+            font=(UI_FONT, 9),
+            bg="#18181B",
+            fg="#CBD5E1",
+            activebackground="#27272A",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=12,
+            pady=8,
+            cursor="hand2",
+            command=upd_win.destroy,
+        )
+        cancel_btn.pack(side="left")
+
+        action_btn = tk.Button(
+            btn_row,
+            text=f"⬇ Atualizar Agora (v{remote_ver})",
+            font=(UI_FONT, 9, "bold"),
+            bg="#F59E0B",
+            fg="#09090B",
+            activebackground="#D97706",
+            activeforeground="#09090B",
+            relief="flat",
+            padx=16,
+            pady=8,
+            cursor="hand2",
+        )
+        action_btn.pack(side="right")
+
+        def _run_update_worker() -> None:
+            action_btn.configure(state="disabled", text="Atualizando...")
+            cancel_btn.configure(state="disabled")
+            update_btn.configure(state="disabled")
+
+            def _worker() -> None:
+                try:
+                    def _on_prog(pr) -> None:
+                        dl_mb = pr.downloaded_bytes / (1024.0 * 1024.0)
+                        tot_mb = pr.total_bytes / (1024.0 * 1024.0) if pr.total_bytes > 0 else 0.0
+                        txt = f"{pr.percent}%  •  {dl_mb:.1f} MB / {tot_mb:.1f} MB  •  {pr.speed_mbps:.2f} MB/s" if tot_mb > 0 else f"{dl_mb:.1f} MB baixados"
+                        root.after(0, lambda p=pr.percent, m=txt: (
+                            _set_bar(p, "#38BDF8"),
+                            status_var.set(f"Baixando atualização v{remote_ver}... ({p}%)"),
+                            metrics_var.set(m),
+                            update_btn_var.set(f"Baixando... {p}%"),
+                        ))
+
+                    def _on_stage(st: str) -> None:
+                        if st == "verifying":
+                            root.after(0, lambda: (
+                                _set_bar(100, "#A855F7"),
+                                status_var.set("Verificando integridade criptográfica (SHA-256)..."),
+                                metrics_var.set("Validando assinatura PE e hash oficial da release"),
+                                update_btn_var.set("Verificando SHA-256..."),
+                            ))
+
+                    staged_exe, verified_sha = download_to_staging(
+                        url,
+                        remote_ver,
+                        current_version=COLLECTOR_VERSION,
+                        expected_sha256=expected_sha,
+                        expected_size_bytes=expected_size,
+                        on_progress=_on_prog,
+                        on_stage=_on_stage,
+                    )
+
+                    root.after(0, lambda: (
+                        _set_bar(100, "#22C55E"),
+                        status_var.set("Fechando serviços e substituindo versão anterior..."),
+                        metrics_var.set(f"SHA-256 OK ({verified_sha[:16]}...) • O coletor será reiniciado em instantes."),
+                        update_btn_var.set("Instalando e reiniciando..."),
+                    ))
+
+                    # Estágio B: sinaliza encerramento limpo antes de disparar o helper
+                    global RUNNING
+                    RUNNING = False
+                    append_updater_log(f"Encerrando serviços locais para troca atômica v{COLLECTOR_VERSION} -> v{remote_ver}")
+
+                    exe_path = os.path.abspath(sys.executable)
+                    launch_external_updater(
+                        staged_exe=staged_exe,
+                        target_exe=exe_path,
+                        old_version=COLLECTOR_VERSION,
+                        new_version=remote_ver,
+                    )
+
+                    def _clean_exit() -> None:
+                        try:
+                            upd_win.destroy()
+                        except Exception:
+                            pass
+                        try:
+                            root.destroy()
+                        except Exception:
+                            pass
+                        os._exit(0)
+
+                    root.after(350, _clean_exit)
+                except Exception as exc:
+                    err_msg = str(exc) or "Falha inesperada durante a atualização."
+                    root.after(0, lambda m=err_msg: (
+                        _set_bar(100, "#EF4444"),
+                        status_var.set(f"Erro na atualização: {m}"),
+                        metrics_var.set("Sua versão atual foi preservada com segurança (rollback)."),
+                        action_btn.configure(state="normal", text="↻ Tentar Novamente"),
+                        cancel_btn.configure(state="normal"),
+                        update_btn.configure(state="normal"),
+                        update_btn_var.set("↻ Tentar Atualizar Novamente"),
+                    ))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        action_btn.configure(command=_run_update_worker)
 
     update_btn = tk.Button(
         update_banner,
@@ -1377,11 +1446,17 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
             data = _fetch_version_json()
             remote_ver = str(data.get("version") or "").strip()
             dl_url = str(data.get("downloadUrl") or "https://bestlaps.pro/downloads/BestLapCollector.exe").strip()
+            if dl_url.startswith("/"):
+                dl_url = f"https://bestlaps.pro{dl_url}"
             notes = str(data.get("notes") or "Melhorias de desempenho e compatibilidade.").strip()
+            remote_sha = str(data.get("sha256") or "").strip()
+            remote_size = int(data.get("sizeBytes") or 0)
             if remote_ver and _parse_semver(remote_ver) > _parse_semver(COLLECTOR_VERSION):
                 update_info["version"] = remote_ver
                 update_info["url"] = dl_url
                 update_info["notes"] = notes
+                update_info["sha256"] = remote_sha
+                update_info["sizeBytes"] = remote_size
 
                 def _show_banner() -> None:
                     global UPDATE_REQUIRED, RECORDING_ENABLED
