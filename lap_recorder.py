@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from acc_reader import ACCSnapshot
 from hd_recorder import HdLapRecorder
 from incident_detector import IncidentDetector
+from lap_validity import LapValidityTracker
 from tournament_collision import (
     TournamentCollisionConfig,
     TournamentCollisionDetector,
@@ -99,6 +100,7 @@ class LapRecorder:
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
         self._hd_recorder = HdLapRecorder(target_hz=200)
         self._incident_detector = IncidentDetector()
+        self._validity_tracker = LapValidityTracker()
         # Universal Tournament Collision & Clean-Race Scoring Engine (desacoplado, non-blocking)
         t_cfg = TournamentCollisionConfig.from_env()
         if not t_cfg.spool_file:
@@ -178,6 +180,7 @@ class LapRecorder:
         self._active_realtime_device = None
         self._hd_recorder.reset()
         self._incident_detector.reset_lap()
+        self._validity_tracker.reset_lap()
         self._rally_max_norm = 0.0
         self._rally_frozen_ticks = 0
         self._rally_start_ts = None
@@ -340,7 +343,18 @@ class LapRecorder:
                     "nativeIncidentCount": getattr(snap, "native_incident_count", None),
                 }
             )
-            # Detecção universal de colisão carro-a-carro para Torneios (O(1), non-blocking)
+            # Rastreamento universal de validade da volta (persiste invalidação até o fim da volta N)
+            try:
+                self._validity_tracker.update(
+                    lap_num=int(g.completedLaps),
+                    sim_is_valid_lap=bool(g.isValidLap),
+                    sim_time_ms=int(g.iCurrentTime),
+                    lap_dist_pct=float(norm_pos),
+                    tyres_out=int(getattr(p, "numberOfTyresOut", 0) or 0),
+                    source_hint=self._cached_game,
+                )
+            except Exception:
+                pass
             try:
                 t_snap = normalize_acc_snapshot(
                     snap,
@@ -1043,6 +1057,9 @@ class LapRecorder:
         input_device = self._detect_input_device_hw(sorted_points)
         steward_summary = self._incident_detector.get_summary()
         steward_summary["tournamentIntegrity"] = self._tournament_detector.get_lap_integrity_summary()
+        validity_dict = self._validity_tracker.state.to_dict()
+        steward_summary["validityState"] = validity_dict
+        steward_summary["xpEligible"] = bool(self._validity_tracker.state.xp_eligible)
         race_pos = int(getattr(g, "position", 0) or 0)
 
         lap_data = {

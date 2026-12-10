@@ -674,6 +674,8 @@ class LMUSharedMemoryReader:
         self._tracked_lap: int = -1
         self._lap_invalidated: bool = False
         self._last_penalties: int = 0
+        self._last_track_limits_steps: int = -1
+        self._off_track_ticks: int = 0
         self._packet_id: int = 0
 
     def _ensure_native_open(self) -> bool:
@@ -839,9 +841,12 @@ class LMUSharedMemoryReader:
         p.carDamage[3] = float(max(dents[2], dents[3]) * 50.0)  # Right
         p.carDamage[4] = float(sum(dents) * 12.5)               # Centre/total
 
-        # 4 Wheels (FL, FR, RL, RR)
+        # 4 Wheels (FL, FR, RL, RR) + detecção nativa de off-track (mSurfaceType: 2=grass, 3=dirt, 4=gravel)
+        wheels_off_track = 0
         for i in range(4):
             w = wheels[i]
+            if int(w.mSurfaceType) in (2, 3, 4):
+                wheels_off_track += 1
             p.wheelPressure[i] = float(w.mPressure * 0.145038) if w.mPressure > 10.0 else 0.0
             t0 = float(max(0.0, w.mTemperature[0] - 273.15)) if w.mTemperature[0] > 100.0 else 0.0
             t1 = float(max(0.0, w.mTemperature[1] - 273.15)) if w.mTemperature[1] > 100.0 else 0.0
@@ -859,14 +864,35 @@ class LMUSharedMemoryReader:
             p.wheelAngularSpeed[i] = float(w.mRotation)
             p.wheelSlip[i] = float(max(0.0, min(1.0, 1.0 - w.mGripFract)))
 
-        # Lap tracking & official invalidation
+        p.numberOfTyresOut = int(wheels_off_track)
+
+        # Lap tracking & official LMU invalidation (combines ALL 5 native signals)
         cur_lap = int(v.mLapNumber)
         if cur_lap != self._tracked_lap:
             self._tracked_lap = cur_lap
             self._lap_invalidated = False
+            self._off_track_ticks = 0
+            if is_native:
+                self._last_track_limits_steps = int(v.mTrackLimitsSteps)
 
+        # 1. Native LMU mLapInvalidated & scoring mCountLapFlag / penalties
         if scoring_lap_invalid or (is_native and bool(v.mLapInvalidated)):
             self._lap_invalidated = True
+
+        # 2. Native LMU mTrackLimitsSteps increment (track cut / off-track)
+        if is_native:
+            cur_tl = int(v.mTrackLimitsSteps)
+            if self._last_track_limits_steps >= 0 and cur_tl > self._last_track_limits_steps:
+                self._lap_invalidated = True
+            self._last_track_limits_steps = cur_tl
+
+        # 3. All 4 wheels off asphalt (grass/dirt/gravel) while moving outside pits
+        if in_pits == 0 and p.speedKmh > 15.0 and wheels_off_track >= 4:
+            self._off_track_ticks += 1
+            if self._off_track_ticks >= 3:
+                self._lap_invalidated = True
+        else:
+            self._off_track_ticks = 0
 
         # Graphics state
         if game_phase == 9:
