@@ -304,6 +304,19 @@ class LapRecorder:
         coord_y = float(g.carCoordinates[car_idx][1])
         coord_z = float(g.carCoordinates[car_idx][2])
 
+        # Proteção contra frames inválidos/zerados (0,0,0) ou NaN momentâneo na memória do simulador:
+        # ignora apenas a coordenada corrompida sem interromper nem resetar a gravação da volta.
+        coord_invalid = (
+            not math.isfinite(coord_x)
+            or not math.isfinite(coord_y)
+            or not math.isfinite(coord_z)
+            or (abs(coord_x) < 1e-6 and abs(coord_y) < 1e-6 and abs(coord_z) < 1e-6)
+        )
+        if coord_invalid and self._points:
+            coord_x = float(self._points[-1]["x"])
+            coord_y = float(self._points[-1].get("y", 0.0))
+            coord_z = float(self._points[-1]["z"])
+
         # Auto-Steward 60Hz incident & cleanliness tracking
         if status == 2 and not is_in_pit:
             try:
@@ -595,6 +608,16 @@ class LapRecorder:
                     cover_ratio = ((max(ds) - min(ds)) / max(1.0, track_length)) if ds else 0.0
                 lap_ok = covered_track or (self._lap_started_cleanly and cover_ratio >= 0.70)
                 if lap_ok and len(self._points) >= 30 and valid_time:
+                    # Fechamento contínuo na linha de chegada: se a coordenada atual do cruzamento é válida
+                    # e está a <= 120m do último ponto gravado, anexa o ponto final antes de salvar a volta
+                    # para eliminar qualquer lacuna na reta de largada/chegada.
+                    if not coord_invalid and self._points:
+                        lp = self._points[-1]
+                        close_gap = math.hypot(coord_x - float(lp["x"]), coord_z - float(lp["z"]))
+                        if 0.25 < close_gap <= 120.0:
+                            closing_pt = dict(live_point)
+                            closing_pt["dist"] = round(max(float(lp["dist"]), track_length), 2)
+                            self._points.append(closing_pt)
                     completed_lap = self._build_and_save_lap(snap)
                     self._last_saved_lap_num = current_laps
                 else:
@@ -635,10 +658,11 @@ class LapRecorder:
             # Avoid appending a stale end-of-previous-lap point (>85%) as the first point of a brand-new lap
             # (happens in iRacing when LapCompleted increments 1 tick before LapDistPct wraps to 0.0)
             # Strict frame/tick deduplication (zero duplicated frames regardless of polling Hz)
-            frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 6))
+            frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 6), round(coord_x, 2), round(coord_z, 2))
             is_new_frame = frame_sig != self._last_recorded_frame_sig
             if (
                 is_new_frame
+                and not coord_invalid
                 and not (rally_mode and self._rally_done)
                 and not (len(self._points) == 0 and norm_pos > 0.85 and self._lap_started_cleanly and not rally_mode)
             ):
