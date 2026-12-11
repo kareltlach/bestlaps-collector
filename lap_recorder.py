@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from acc_reader import ACCSnapshot
 from hd_recorder import HdLapRecorder
 from incident_detector import IncidentDetector
+from input_device_detector import DetectedInputDevice, LapInputDeviceTracker
 from lap_validity import LapValidityTracker
 from tournament_collision import (
     TournamentCollisionConfig,
@@ -122,6 +123,7 @@ class LapRecorder:
         self._last_xinput_packets: Dict[int, int] = {}
         self._last_wheel_axes: Dict[int, tuple] = {}
         self._last_hw_poll_ts: float = 0.0
+        self._input_tracker = LapInputDeviceTracker()
         self._last_ilast_time: Optional[int] = None
         # Rally point-to-point stage tracking (AC Rally has no S/F line and completedLaps never increments)
         self._rally_done: bool = False
@@ -791,6 +793,7 @@ class LapRecorder:
         if now - self._last_hw_poll_ts < 0.15:
             return
         self._last_hw_poll_ts = now
+        self._input_tracker.poll_windows_activity()
 
         try:
             import ctypes
@@ -1083,8 +1086,22 @@ class LapRecorder:
                         cum += seg
                     sorted_points[idx_p]["dist"] = round(cum, 3)
 
-        # Detect input device (Volante / Controle / Mouse / Teclado) using real Windows hardware APIs + telemetry fallback
-        input_device = self._detect_input_device_hw(sorted_points)
+        # Detect input device (type, brand, model, label) per lap using real hardware activity + VID/PID/OEMName
+        distinct_steers = len({round(pt.get("steer", 0.0), 1) for pt in sorted_points if abs(pt.get("steer", 0.0)) > 0.5})
+        active_pedals = [pt.get("gas", 0.0) for pt in sorted_points if pt.get("gas", 0.0) > 1.0] + [
+            pt.get("brake", 0.0) for pt in sorted_points if pt.get("brake", 0.0) > 1.0
+        ]
+        binary_ratio = (
+            sum(1 for v in active_pedals if v < 4.0 or v > 96.0) / len(active_pedals)
+            if active_pedals
+            else 0.0
+        )
+        detected_dev: DetectedInputDevice = self._input_tracker.resolve_lap_device(
+            distinct_steers=distinct_steers,
+            binary_pedal_ratio=binary_ratio,
+        )
+        self._input_tracker.reset_lap()
+        input_device = detected_dev.device_label
         steward_summary = self._incident_detector.get_summary()
         steward_summary["tournamentIntegrity"] = self._tournament_detector.get_lap_integrity_summary()
         validity_dict = self._validity_tracker.state.to_dict()
@@ -1097,6 +1114,10 @@ class LapRecorder:
             "game": self._detect_active_game(getattr(s, "smVersion", "")),
             "sessionType": map_session_type(getattr(g, "session", -1)) or None,
             "inputDevice": input_device,
+            "device_type": detected_dev.device_type,
+            "device_brand": detected_dev.device_brand or None,
+            "device_model": detected_dev.device_model or None,
+            "device_label": detected_dev.device_label,
             "lapNumber": int(g.completedLaps),
             "racePosition": race_pos if race_pos > 0 else None,
             "incidentsCount": steward_summary["incidentsCount"],
