@@ -71,6 +71,10 @@ def map_session_type(raw_session: int) -> str:
     return AC_SESSION_TYPE_MAP.get(int(raw_session), "")
 
 
+MIN_VALID_LAP_MS = 15_000
+MIN_MOVING_SAMPLES = 50
+
+
 class LapRecorder:
     def __init__(self, laps_dir: Optional[Path] = None) -> None:
         self.laps_dir = laps_dir or (Path(__file__).resolve().parent / "laps")
@@ -613,15 +617,26 @@ class LapRecorder:
                         )
                     else:
                         covered_track = False
-                valid_time = (5000 < g.iLastTime < 3_600_000) or (5000 < last_pt_time < 3_600_000)
-                # Laps that started at a real S/F crossing are ALWAYS saved when >= 70% of the circuit was
-                # recorded (never lose a lap to a few dropped ticks); partial out-laps are still rejected.
+                valid_time = (MIN_VALID_LAP_MS <= int(g.iLastTime) < 3_600_000) or (
+                    MIN_VALID_LAP_MS <= int(last_pt_time) < 3_600_000
+                )
+                # Require real S/F line transition (norm_pos wrap) OR >= 75% of circuit distance covered
+                real_sf_transition = (
+                    self._last_norm_pos is not None
+                    and self._last_norm_pos > 0.80
+                    and norm_pos < 0.20
+                )
                 cover_ratio = 1.0
                 if active_game not in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") and self._points:
                     ds = [pt["dist"] for pt in self._points if 0.0 <= pt["dist"] <= track_length * 1.05]
                     cover_ratio = ((max(ds) - min(ds)) / max(1.0, track_length)) if ds else 0.0
-                lap_ok = covered_track or (self._lap_started_cleanly and cover_ratio >= 0.70)
-                if lap_ok and len(self._points) >= 30 and valid_time:
+                moving_samples = sum(1 for pt in self._points if float(pt.get("speed", 0.0)) > 1.0)
+                lap_ok = (covered_track or (cover_ratio >= 0.75)) and (
+                    real_sf_transition or cover_ratio >= 0.75
+                )
+                # Ignore ghost increments where mLastLapTime <= 0 and real lap duration < 15s
+                ghost_reset = int(g.iLastTime) <= 0 and int(last_pt_time) < MIN_VALID_LAP_MS
+                if lap_ok and not ghost_reset and moving_samples >= MIN_MOVING_SAMPLES and valid_time:
                     # Fechamento contínuo na linha de chegada: se a coordenada atual do cruzamento é válida
                     # e está a <= 120m do último ponto gravado, anexa o ponto final antes de salvar a volta
                     # para eliminar qualquer lacuna na reta de largada/chegada.
@@ -633,11 +648,13 @@ class LapRecorder:
                             closing_pt["dist"] = round(max(float(lp["dist"]), track_length), 2)
                             self._points.append(closing_pt)
                     completed_lap = self._build_and_save_lap(snap)
-                    self._last_saved_lap_num = current_laps
+                    if completed_lap is not None:
+                        self._last_saved_lap_num = current_laps
                 else:
                     print(
-                        f"[LAP SKIPPED] pts={len(self._points)} cover={cover_ratio:.2f} "
-                        f"clean={self._lap_started_cleanly} time={int(g.iLastTime)}ms"
+                        f"[LAP SKIPPED] pts={len(self._points)} moving={moving_samples} "
+                        f"cover={cover_ratio:.2f} sf={real_sf_transition} "
+                        f"clean={self._lap_started_cleanly} time={int(g.iLastTime)}ms/{int(last_pt_time)}ms"
                     )
 
                 # Start new lap cleanly
@@ -943,7 +960,7 @@ class LapRecorder:
             return "Mouse"
         return "Teclado"
 
-    def _build_and_save_lap(self, snap: ACCSnapshot, force_time_ms: int = 0) -> Dict[str, Any]:
+    def _build_and_save_lap(self, snap: ACCSnapshot, force_time_ms: int = 0) -> Optional[Dict[str, Any]]:
         g = snap.graphics
         s = snap.static
 
@@ -953,7 +970,20 @@ class LapRecorder:
         if force_time_ms and force_time_ms > 0:
             lap_time_ms = int(force_time_ms)
         else:
-            lap_time_ms = int(g.iLastTime) if 5000 < int(g.iLastTime) < 3_600_000 else last_pt_time
+            lap_time_ms = (
+                int(g.iLastTime)
+                if MIN_VALID_LAP_MS <= int(g.iLastTime) < 3_600_000
+                else last_pt_time
+            )
+
+        # Universal hard guard against ghost / micro-laps (< 15.0s or < 50 moving samples)
+        moving_samples = sum(1 for pt in self._points if float(pt.get("speed", 0.0)) > 1.0)
+        if lap_time_ms < MIN_VALID_LAP_MS or moving_samples < MIN_MOVING_SAMPLES:
+            print(
+                f"[LAP REJECTED MICRO-LAP] time={lap_time_ms}ms moving={moving_samples} "
+                f"pts={len(self._points)} track={track}"
+            )
+            return None
         track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
 
         # Ensure sector times sum consistently

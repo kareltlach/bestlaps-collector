@@ -672,6 +672,8 @@ class LMUSharedMemoryReader:
 
         # Shared lap-tracking state
         self._tracked_lap: int = -1
+        self._safe_completed_laps: int = 0
+        self._prev_lap_dist_pct: Optional[float] = None
         self._lap_invalidated: bool = False
         self._last_penalties: int = 0
         self._last_track_limits_steps: int = -1
@@ -904,18 +906,43 @@ class LMUSharedMemoryReader:
 
         g.session = mapped_session
         g.isInPit = int(in_pits)
-        g.completedLaps = max(0, cur_lap)
+        cur_lap_dist_pct = (
+            float(max(0.0, min(1.0, player_lap_dist / lap_dist_total)))
+            if lap_dist_total > 100.0
+            else 0.0
+        )
+        cur_elapsed_ms = int(max(0.0, (v.mElapsedTime - v.mLapStartET) * 1000.0))
+        real_sf_cross = (
+            self._prev_lap_dist_pct is not None
+            and self._prev_lap_dist_pct > 0.80
+            and cur_lap_dist_pct < 0.20
+        )
+        raw_completed = max(0, cur_lap)
+        if raw_completed < self._safe_completed_laps:
+            # Session restart / reset
+            self._safe_completed_laps = raw_completed
+        elif raw_completed > self._safe_completed_laps:
+            # Guard against bogus mTotalLaps/mLapNumber increments during Return to Garage / ESC / pit reset
+            if (in_pits == 1 or not in_realtime) and not real_sf_cross:
+                pass
+            elif last_lap_ms < 15_000 and not real_sf_cross and cur_elapsed_ms < 15_000:
+                pass
+            else:
+                self._safe_completed_laps = raw_completed
+        self._prev_lap_dist_pct = cur_lap_dist_pct if lap_dist_total > 100.0 else self._prev_lap_dist_pct
+
+        g.completedLaps = self._safe_completed_laps
         g.position = max(0, int(player_place))
         g.currentSectorIndex = sector_idx
-        g.iCurrentTime = int(max(0.0, (v.mElapsedTime - v.mLapStartET) * 1000.0))
-        if last_lap_ms > 0:
+        g.iCurrentTime = cur_elapsed_ms
+        if last_lap_ms >= 15_000:
             g.iLastTime = last_lap_ms
-        if best_lap_ms > 0:
+        if best_lap_ms >= 15_000:
             g.iBestTime = best_lap_ms
         if session_time_left > 0.0:
             g.sessionTimeLeft = float(session_time_left)
         if lap_dist_total > 100.0:
-            g.normalizedCarPosition = float(max(0.0, min(1.0, player_lap_dist / lap_dist_total)))
+            g.normalizedCarPosition = cur_lap_dist_pct
             s.trackSPlineLength = float(lap_dist_total)
         g.isValidLap = 0 if self._lap_invalidated else 1
         g.carCoordinates[0][0] = float(v.mPos.x)
@@ -992,9 +1019,9 @@ class LMUSharedMemoryReader:
                     player_lap_dist = float(sv.mLapDist)
                     player_place = int(sv.mPlace)
                     sector_idx = _map_lmu_sector(int(sv.mSector))
-                    if sv.mLastLapTime > 1.0:
+                    if sv.mLastLapTime >= 15.0:
                         last_lap_ms = int(sv.mLastLapTime * 1000.0)
-                    if sv.mBestLapTime > 1.0:
+                    if sv.mBestLapTime >= 15.0:
                         best_lap_ms = int(sv.mBestLapTime * 1000.0)
                     if int(sv.mCountLapFlag) == 0 and int(sv.mTotalLaps) >= 0:
                         scoring_lap_invalid = True
@@ -1150,9 +1177,9 @@ class LMUSharedMemoryReader:
                             player_lap_dist = float(sv.mLapDist)
                             player_place = int(sv.mPlace)
                             sector_idx = _map_lmu_sector(int(sv.mSector))
-                            if sv.mLastLapTime > 1.0:
+                            if sv.mLastLapTime >= 15.0:
                                 last_lap_ms = int(sv.mLastLapTime * 1000.0)
-                            if sv.mBestLapTime > 1.0:
+                            if sv.mBestLapTime >= 15.0:
                                 best_lap_ms = int(sv.mBestLapTime * 1000.0)
                             if int(sv.mCountLapFlag) == 0 and int(sv.mTotalLaps) >= 0:
                                 scoring_lap_invalid = True
