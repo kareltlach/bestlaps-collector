@@ -443,6 +443,30 @@ async def telemetry_loop() -> None:
             last_broadcast_ts = now_perf
             try:
                 from radar_engine import build_radar_payload
+                # Extract real 3D opponent coordinates from shared memory graphics (ACC, AC, AC EVO, LMU, AMS2, etc.)
+                _phys, _gfx, _stat = snap
+                if hasattr(_gfx, "carCoordinates") and hasattr(_gfx, "activeCars"):
+                    _n_cars = max(0, min(60, int(getattr(_gfx, "activeCars", 0) or 0)))
+                    _p_id = int(getattr(_gfx, "playerCarID", 0) or 0)
+                    _car_ids = getattr(_gfx, "carID", None)
+                    _opps = []
+                    _px = float(_gfx.carCoordinates[0][0]) if _n_cars > 0 else float("nan")
+                    _pz = float(_gfx.carCoordinates[0][2]) if _n_cars > 0 else float("nan")
+                    for _ci in range(_n_cars):
+                        _cid = int(_car_ids[_ci]) if _car_ids is not None else _ci
+                        _cx = float(_gfx.carCoordinates[_ci][0])
+                        _cz = float(_gfx.carCoordinates[_ci][2])
+                        if _cid == _p_id or (_ci == 0 and _car_ids is None):
+                            _px, _pz = _cx, _cz
+                            continue
+                        if _cx == 0.0 and _cz == 0.0:
+                            continue
+                        _opps.append({"x": _cx, "z": _cz, "is_player": False, "in_pit": False})
+                    if _opps:
+                        live["x"] = _px
+                        live["z"] = _pz
+                        live["yaw"] = float(getattr(_phys, "heading", 0.0) or 0.0)
+                        live["opponents"] = _opps
                 radar_info = build_radar_payload(live)
                 live["nearby_cars"] = radar_info["nearby_cars"]
                 live["radar_alert"] = radar_info["radar_alert"]

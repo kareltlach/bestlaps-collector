@@ -22,6 +22,14 @@ def _finite(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _norm_pedal_pct(raw: Any) -> float:
+    """Normalize pedal input to 0..100 percentage (handles both 0..1 and 0..100 inputs)."""
+    v = _finite(raw, 0.0)
+    if v < 0.0:
+        return 0.0
+    if 0.0 < v <= 1.0:
+        v = v * 100.0
+    return max(0.0, min(100.0, v))
 def _norm_quad(raw: Any, default: float) -> list[float]:
     if isinstance(raw, (list, tuple)) and len(raw) >= 4:
         return [round(_finite(raw[i], default), 2) for i in range(4)]
@@ -85,9 +93,10 @@ class OverlayTelemetryNormalizer:
         max_rpm = max(3000.0, self._peak_rpm)
         rpm_pct = max(0.0, min(1.0, rpm / max_rpm))
 
-        throttle = max(0.0, min(1.0, _finite(pt.get("throttle", live.get("throttle", 0.0)), 0.0)))
-        brake = max(0.0, min(1.0, _finite(pt.get("brake", live.get("brake", 0.0)), 0.0)))
-        clutch = max(0.0, min(1.0, _finite(pt.get("clutch", live.get("clutch", 0.0)), 0.0)))
+        gas_pct = _norm_pedal_pct(pt.get("gas", pt.get("throttle", live.get("gas", live.get("throttle", 0.0)))))
+        brake_pct = _norm_pedal_pct(pt.get("brake", live.get("brake", 0.0)))
+        clutch_pct = _norm_pedal_pct(pt.get("clutch", live.get("clutch", 0.0)))
+        brake_norm = brake_pct / 100.0
         steer = max(-1.0, min(1.0, _finite(pt.get("steer", live.get("steer", 0.0)), 0.0)))
         gear = int(_finite(pt.get("gear", live.get("gear", 0)), 0))
 
@@ -105,7 +114,7 @@ class OverlayTelemetryNormalizer:
         self._last_speed_ms = speed_ms
 
         # 3. Trail Braking (overlap of brake + steering input)
-        trail_braking = round(min(1.0, brake * abs(steer) * 2.2), 3)
+        trail_braking = round(min(1.0, brake_norm * abs(steer) * 2.2), 3)
 
         # 4. Speed Trap (session peak speed)
         if speed_kmh > self._speed_trap_kmh:
@@ -118,7 +127,7 @@ class OverlayTelemetryNormalizer:
         if isinstance(raw_brake_temp, (list, tuple)) and len(raw_brake_temp) >= 4:
             brake_temp = _norm_quad(raw_brake_temp, 260.0)
         else:
-            heat = brake * speed_kmh * 0.45 * dt
+            heat = brake_norm * speed_kmh * 0.45 * dt
             cool = max(0.0, (self._est_brake_temp - 180.0) * 0.12 * dt)
             self._est_brake_temp = max(180.0, min(880.0, self._est_brake_temp + heat - cool))
             b_val = round(self._est_brake_temp, 1)
@@ -173,9 +182,10 @@ class OverlayTelemetryNormalizer:
             pt["speed"] = round(speed_kmh, 1)
             pt["rpm"] = round(rpm, 0)
             pt["gear"] = gear
-            pt["throttle"] = round(throttle, 3)
-            pt["brake"] = round(brake, 3)
-            pt["clutch"] = round(clutch, 3)
+            pt["gas"] = round(gas_pct, 1)
+            pt["throttle"] = round(gas_pct, 1)
+            pt["brake"] = round(brake_pct, 1)
+            pt["clutch"] = round(clutch_pct, 1)
             pt["steer"] = round(steer, 3)
             pt["gLat"] = round(g_lat, 2)
             pt["gLong"] = round(g_long, 2)
