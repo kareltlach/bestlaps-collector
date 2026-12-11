@@ -18,6 +18,7 @@ from collections import defaultdict
 import glob
 import gzip
 import json
+import math
 import os
 import re
 import unicodedata
@@ -44,6 +45,81 @@ def normalize_game_id(game_name: str) -> str:
     ascii_str = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
     slug = re.sub(r"[^A-Z0-9]+", "_", ascii_str.upper()).strip("_")
     return slug or "SIM"
+
+
+def _resample_loop(pts: List[Dict[str, Any]], count: int = 120) -> List[Tuple[float, float]]:
+    n = len(pts)
+    if n < 2:
+        return []
+    cum = [0.0] * n
+    for i in range(1, n):
+        cum[i] = cum[i - 1] + math.hypot(
+            float(pts[i]["x"]) - float(pts[i - 1]["x"]),
+            float(pts[i]["z"]) - float(pts[i - 1]["z"]),
+        )
+    total = cum[-1]
+    if total < 1e-3:
+        return []
+    out: List[Tuple[float, float]] = []
+    j = 0
+    for k in range(count):
+        target = (k / count) * total
+        while j < n - 2 and cum[j + 1] < target:
+            j += 1
+        seg = max(1e-6, cum[j + 1] - cum[j])
+        t = max(0.0, min(1.0, (target - cum[j]) / seg))
+        x = float(pts[j]["x"]) + (float(pts[j + 1]["x"]) - float(pts[j]["x"])) * t
+        z = float(pts[j]["z"]) + (float(pts[j + 1]["z"]) - float(pts[j]["z"])) * t
+        out.append((x, z))
+    return out
+
+
+def align_lap_points_rigid(
+    lap_points: List[Dict[str, Any]],
+    official_centerline: List[Dict[str, float]],
+) -> List[Dict[str, Any]]:
+    """
+    Alinhamento rígido global 2D Kabsch (translação + rotação + escala métrica uniforme)
+    aplicável universalmente a qualquer jogo e pista no backfill de voltas existentes.
+    Preserva 100% das variações laterais reais do piloto sem esticar pontos ao centro.
+    """
+    if len(lap_points) < 20 or len(official_centerline) < 20:
+        return lap_points
+    m = 120
+    src = _resample_loop(lap_points, m)
+    dst = _resample_loop(official_centerline, m)
+    if len(src) != m or len(dst) != m:
+        return lap_points
+
+    sx = sum(p[0] for p in src) / m
+    sz = sum(p[1] for p in src) / m
+    dx = sum(p[0] for p in dst) / m
+    dz = sum(p[1] for p in dst) / m
+
+    if math.hypot(dx - sx, dz - sz) < 8.0:
+        return lap_points
+
+    src_var = sum((p[0] - sx) ** 2 + (p[1] - sz) ** 2 for p in src)
+    dst_var = sum((p[0] - dx) ** 2 + (p[1] - dz) ** 2 for p in dst)
+    if src_var < 1e-3 or dst_var < 1e-3:
+        return lap_points
+    scale = max(0.92, min(1.08, math.sqrt(dst_var / src_var)))
+
+    dot = sum((src[i][0] - sx) * (dst[i][0] - dx) + (src[i][1] - sz) * (dst[i][1] - dz) for i in range(m))
+    cross = sum((src[i][0] - sx) * (dst[i][1] - dz) - (src[i][1] - sz) * (dst[i][0] - dx) for i in range(m))
+    theta = math.atan2(cross, dot)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+
+    aligned: List[Dict[str, Any]] = []
+    for p in lap_points:
+        rx = float(p["x"]) - sx
+        rz = float(p["z"]) - sz
+        np = dict(p)
+        np["x"] = round(dx + scale * (cos_t * rx - sin_t * rz), 3)
+        np["z"] = round(dz + scale * (sin_t * rx + cos_t * rz), 3)
+        aligned.append(np)
+    return aligned
 
 
 def _load_lap_file(path: str) -> Dict[str, Any] | None:
@@ -88,7 +164,7 @@ def backfill_from_laps(laps: List[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict
 
         acc = VariableWidthBoundaryAccumulator(centerline, default_half_width_m=5.5)
         for lap in track_laps:
-            pts = lap.get("points") or []
+            pts = align_lap_points_rigid(lap.get("points") or [], centerline)
             n = len(pts)
             for i, p in enumerate(pts):
                 if "x" not in p or "z" not in p:
