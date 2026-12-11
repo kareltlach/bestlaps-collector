@@ -32,6 +32,36 @@ def _get_hwnd(title: str) -> int:
         return 0
 
 
+def _resolve_hwnd(win, title: str) -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        if win is not None and getattr(win, "native", None) is not None:
+            h = int(win.native.Handle.ToInt64())
+            if h:
+                return h
+    except Exception:
+        pass
+    return _get_hwnd(title)
+
+
+def _get_window_rect_dict(hwnd: int) -> dict | None:
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        rect = _RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return {
+                "x": int(rect.left),
+                "y": int(rect.top),
+                "width": max(100, int(rect.right - rect.left)),
+                "height": max(40, int(rect.bottom - rect.top)),
+            }
+    except Exception:
+        pass
+    return None
+
+
 def _apply_win32_layered(title: str, opacity: float = 0.92) -> None:
     """Apply Win32 WS_EX_LAYERED with both LWA_COLORKEY (#010203) and LWA_ALPHA (opacity)."""
     if sys.platform != "win32":
@@ -78,68 +108,85 @@ def main() -> None:
             self._win = win
 
         def move_to(self, x: int, y: int) -> None:
-            """Direct, zero-lag Win32 SetWindowPos move on the WinForms UI thread across all monitors."""
-            if sys.platform != "win32" or self._win is None:
+            """Direct, zero-lag Win32 SetWindowPos move across all monitors."""
+            if sys.platform != "win32":
+                return
+            hwnd = _resolve_hwnd(self._win, self._title)
+            if not hwnd:
                 return
             try:
-                import System  # type: ignore
-
-                def _do_move() -> None:
-                    try:
-                        hwnd = int(self._win.native.Handle.ToInt64())
-                        # SWP_NOSIZE (0x0001) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
-                        ctypes.windll.user32.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0, 0x0015)
-                    except Exception:
-                        pass
-
-                self._win.native.BeginInvoke(System.Action(_do_move))
+                # SWP_NOSIZE (0x0001) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
+                ctypes.windll.user32.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0, 0x0015)
             except Exception:
                 try:
-                    self._win.move(int(x), int(y))
+                    if self._win is not None:
+                        self._win.move(int(x), int(y))
                 except Exception:
                     pass
 
-        def start_drag(self) -> None:
-            """Trigger native Windows OS drag on the WinForms UI thread (100% smooth across all monitors)."""
-            if sys.platform != "win32" or self._win is None:
-                return
+        def start_drag(self) -> dict | None:
+            """Trigger native Windows OS drag (SimHub-style WM_NCLBUTTONDOWN HTCAPTION) and return final (x, y)."""
+            if sys.platform != "win32":
+                return None
+            hwnd = _resolve_hwnd(self._win, self._title)
+            if not hwnd:
+                return None
+            result: dict | None = None
+
+            def _do_drag() -> None:
+                nonlocal result
+                try:
+                    user32 = ctypes.windll.user32
+                    user32.ReleaseCapture()
+                    # WM_NCLBUTTONDOWN (0x00A1), HTCAPTION (2) — blocks until user releases mouse button
+                    user32.SendMessageW(hwnd, 0x00A1, 2, 0)
+                    result = _get_window_rect_dict(hwnd)
+                except Exception:
+                    pass
+
             try:
                 import System  # type: ignore
 
-                def _do_drag() -> None:
-                    try:
-                        hwnd = int(self._win.native.Handle.ToInt64())
-                        user32 = ctypes.windll.user32
-                        user32.ReleaseCapture()
-                        # WM_NCLBUTTONDOWN (0x00A1), HTCAPTION (2)
-                        user32.SendMessageW(hwnd, 0x00A1, 2, 0)
-                    except Exception:
-                        pass
-
-                self._win.native.BeginInvoke(System.Action(_do_drag))
+                if self._win is not None and getattr(self._win, "native", None) is not None:
+                    self._win.native.Invoke(System.Action(_do_drag))
+                    return result or _get_window_rect_dict(hwnd)
             except Exception:
                 pass
 
-        def start_resize(self) -> None:
-            """Trigger native Windows OS bottom-right resize on the WinForms UI thread."""
-            if sys.platform != "win32" or self._win is None:
-                return
+            _do_drag()
+            return result or _get_window_rect_dict(hwnd)
+
+        def start_resize(self) -> dict | None:
+            """Trigger native Windows OS bottom-right resize and return final bounds."""
+            if sys.platform != "win32":
+                return None
+            hwnd = _resolve_hwnd(self._win, self._title)
+            if not hwnd:
+                return None
+            result: dict | None = None
+
+            def _do_resize() -> None:
+                nonlocal result
+                try:
+                    user32 = ctypes.windll.user32
+                    user32.ReleaseCapture()
+                    # WM_NCLBUTTONDOWN (0x00A1), HTBOTTOMRIGHT (17)
+                    user32.SendMessageW(hwnd, 0x00A1, 17, 0)
+                    result = _get_window_rect_dict(hwnd)
+                except Exception:
+                    pass
+
             try:
                 import System  # type: ignore
 
-                def _do_resize() -> None:
-                    try:
-                        hwnd = int(self._win.native.Handle.ToInt64())
-                        user32 = ctypes.windll.user32
-                        user32.ReleaseCapture()
-                        # WM_NCLBUTTONDOWN (0x00A1), HTBOTTOMRIGHT (17)
-                        user32.SendMessageW(hwnd, 0x00A1, 17, 0)
-                    except Exception:
-                        pass
-
-                self._win.native.BeginInvoke(System.Action(_do_resize))
+                if self._win is not None and getattr(self._win, "native", None) is not None:
+                    self._win.native.Invoke(System.Action(_do_resize))
+                    return result or _get_window_rect_dict(hwnd)
             except Exception:
                 pass
+
+            _do_resize()
+            return result or _get_window_rect_dict(hwnd)
 
         def set_opacity(self, opacity: float) -> None:
             _apply_win32_layered(self._title, float(opacity))
@@ -178,7 +225,7 @@ def main() -> None:
         height=max(40, args.h),
         min_size=(100, 40),
         frameless=True,
-        easy_drag=True,
+        easy_drag=False,
         on_top=True,
         transparent=False,
         resizable=True,
