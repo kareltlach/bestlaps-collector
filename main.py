@@ -441,6 +441,21 @@ async def telemetry_loop() -> None:
         now_perf = time.perf_counter()
         if now_perf - last_broadcast_ts >= 0.05:
             last_broadcast_ts = now_perf
+            try:
+                from radar_engine import build_radar_payload
+                radar_info = build_radar_payload(live)
+                live["nearby_cars"] = radar_info["nearby_cars"]
+                live["radar_alert"] = radar_info["radar_alert"]
+            except Exception:
+                live.setdefault("nearby_cars", [])
+                live.setdefault("radar_alert", "FREE")
+            try:
+                if not hasattr(telemetry_loop, "_overlay_normalizer"):
+                    from overlay_telemetry_normalizer import OverlayTelemetryNormalizer
+                    telemetry_loop._overlay_normalizer = OverlayTelemetryNormalizer()
+                telemetry_loop._overlay_normalizer.normalize(live, now_ts=now_perf)
+            except Exception:
+                pass
             await broadcast(
                 {
                     "type": "live",
