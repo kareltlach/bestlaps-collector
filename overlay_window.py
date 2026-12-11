@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import os
 import sys
+import time
 import webview
 
 
@@ -20,6 +21,13 @@ class _RECT(ctypes.Structure):
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_long),
+        ("y", ctypes.c_long),
     ]
 
 
@@ -62,8 +70,8 @@ def _get_window_rect_dict(hwnd: int) -> dict | None:
     return None
 
 
-def _apply_win32_layered(title: str, opacity: float = 0.92) -> None:
-    """Apply Win32 WS_EX_LAYERED with both LWA_COLORKEY (#010203) and LWA_ALPHA (opacity)."""
+def _apply_win32_layered(title: str, opacity: float = 0.92, click_through: bool = False) -> None:
+    """Apply Win32 WS_EX_LAYERED with LWA_COLORKEY (#010203), LWA_ALPHA (opacity), and optional WS_EX_TRANSPARENT."""
     if sys.platform != "win32":
         return
     try:
@@ -72,16 +80,26 @@ def _apply_win32_layered(title: str, opacity: float = 0.92) -> None:
         if not hwnd:
             return
         GWL_EXSTYLE = -20
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_LAYERED = 0x00080000
         LWA_COLORKEY = 0x00000001
         LWA_ALPHA = 0x00000002
         alpha_byte = max(25, min(255, int(round(opacity * 255))))
-        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED
+        if click_through:
+            style |= WS_EX_TRANSPARENT
+        else:
+            style &= ~WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
         # RGB(1, 2, 3) -> COLORREF 0x00BBGGRR = 0x00030201
         user32.SetLayeredWindowAttributes(hwnd, 0x00030201, alpha_byte, LWA_COLORKEY | LWA_ALPHA)
     except Exception:
         pass
+
+
+def compute_drag_target(cursor_x: int, cursor_y: int, offset_x: int, offset_y: int) -> tuple[int, int]:
+    """Pure coordinate helper supporting multi-monitor setups including negative X/Y coordinates."""
+    return int(cursor_x - offset_x), int(cursor_y - offset_y)
 
 
 def main() -> None:
@@ -103,9 +121,17 @@ def main() -> None:
         def __init__(self, title: str) -> None:
             self._win = None
             self._title = title
+            self._opacity = 0.92
+            self._click_through = False
 
         def set_window(self, win) -> None:
             self._win = win
+
+        def set_click_through(self, enabled: bool) -> bool:
+            """Toggle Win32 WS_EX_TRANSPARENT click-through (ON when locked, OFF in edit/drag mode)."""
+            self._click_through = bool(enabled)
+            _apply_win32_layered(self._title, self._opacity, self._click_through)
+            return self._click_through
 
         def move_to(self, x: int, y: int) -> None:
             """Direct, zero-lag Win32 SetWindowPos move across all monitors."""
@@ -125,36 +151,43 @@ def main() -> None:
                     pass
 
         def start_drag(self) -> dict | None:
-            """Trigger native Windows OS drag (SimHub-style WM_NCLBUTTONDOWN HTCAPTION) and return final (x, y)."""
-            if sys.platform != "win32":
+            """
+            120Hz native Win32 GetCursorPos + GetAsyncKeyState(VK_LBUTTON) drag loop.
+            Bypasses WebView2 child HWND capture conflicts and works seamlessly across
+            all monitors (including negative X/Y coordinates) with zero DPI drift.
+            """
+            if sys.platform != "win32" or self._click_through:
                 return None
             hwnd = _resolve_hwnd(self._win, self._title)
             if not hwnd:
                 return None
-            result: dict | None = None
-
-            def _do_drag() -> None:
-                nonlocal result
-                try:
-                    user32 = ctypes.windll.user32
-                    user32.ReleaseCapture()
-                    # WM_NCLBUTTONDOWN (0x00A1), HTCAPTION (2) — blocks until user releases mouse button
-                    user32.SendMessageW(hwnd, 0x00A1, 2, 0)
-                    result = _get_window_rect_dict(hwnd)
-                except Exception:
-                    pass
-
             try:
-                import System  # type: ignore
+                user32 = ctypes.windll.user32
+                start_pt = _POINT()
+                rect = _RECT()
+                if not user32.GetCursorPos(ctypes.byref(start_pt)):
+                    return _get_window_rect_dict(hwnd)
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return None
+                offset_x = start_pt.x - rect.left
+                offset_y = start_pt.y - rect.top
+                VK_LBUTTON = 0x01
+                SWP_FLAGS = 0x0015  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                last_x, last_y = rect.left, rect.top
 
-                if self._win is not None and getattr(self._win, "native", None) is not None:
-                    self._win.native.Invoke(System.Action(_do_drag))
-                    return result or _get_window_rect_dict(hwnd)
+                # Follow physical OS cursor at 120Hz until left mouse button is released
+                while (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0:
+                    cur_pt = _POINT()
+                    if user32.GetCursorPos(ctypes.byref(cur_pt)):
+                        nx, ny = compute_drag_target(cur_pt.x, cur_pt.y, offset_x, offset_y)
+                        if nx != last_x or ny != last_y:
+                            user32.SetWindowPos(hwnd, 0, nx, ny, 0, 0, SWP_FLAGS)
+                            last_x, last_y = nx, ny
+                    time.sleep(0.008)
+
+                return _get_window_rect_dict(hwnd)
             except Exception:
-                pass
-
-            _do_drag()
-            return result or _get_window_rect_dict(hwnd)
+                return _get_window_rect_dict(hwnd)
 
         def start_resize(self) -> dict | None:
             """Trigger native Windows OS bottom-right resize and return final bounds."""
@@ -189,7 +222,8 @@ def main() -> None:
             return result or _get_window_rect_dict(hwnd)
 
         def set_opacity(self, opacity: float) -> None:
-            _apply_win32_layered(self._title, float(opacity))
+            self._opacity = float(opacity)
+            _apply_win32_layered(self._title, self._opacity, self._click_through)
 
         def set_bounds(self, x: int, y: int, width: int, height: int) -> None:
             if sys.platform == "win32":
