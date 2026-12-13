@@ -170,32 +170,54 @@ def _detect_running_dirt_game() -> str:
     return "DiRT Rally 2.0"
 
 
+def _get_documents_dirs() -> list[str]:
+    """Returns candidate Windows/OneDrive Documents\\My Games directories."""
+    dirs: list[str] = []
+    # 1. Exact Windows Shell Documents folder (handles OneDrive & custom folder redirection)
+    if os.name == "nt":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+                dirs.append(os.path.join(buf.value, "My Games"))
+        except Exception:
+            pass
+    home = os.path.expanduser("~")
+    for cand in (
+        os.path.join(home, "Documents", "My Games"),
+        os.path.join(home, "OneDrive", "Documents", "My Games"),
+    ):
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
+
+
 def ensure_dirt_rally_udp_config(port: int = DIRT_UDP_PORT) -> None:
     """
     Non-destructively enables Codemasters UDP telemetry (extradata="3") in
-    DiRT Rally and DiRT Rally 2.0 hardware_settings_config.xml if installed.
+    DiRT Rally and DiRT Rally 2.0 hardware_settings_config.xml if installed
+    (including OneDrive-redirected Documents folders).
     """
-    docs = os.path.join(os.path.expanduser("~"), "Documents", "My Games")
-    for folder in ("DiRT Rally", "DiRT Rally 2.0"):
-        cfg_path = os.path.join(docs, folder, "hardwaresettings", "hardware_settings_config.xml")
-        if not os.path.isfile(cfg_path):
-            continue
-        try:
-            with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
-                xml = f.read()
-            if f'port="{port}"' in xml and 'extradata="3"' in xml and 'enabled="true"' in xml:
+    for docs in _get_documents_dirs():
+        for folder in ("DiRT Rally", "DiRT Rally 2.0"):
+            cfg_path = os.path.join(docs, folder, "hardwaresettings", "hardware_settings_config.xml")
+            if not os.path.isfile(cfg_path):
                 continue
-            udp_tag = f'<udp enabled="true" extradata="3" ip="127.0.0.1" port="{port}" delay="1" />'
-            if "<udp " in xml:
-                xml = re.sub(r"<udp\b[^>]*/?>", udp_tag, xml, count=1)
-            elif "</motion_platform>" in xml:
-                xml = xml.replace("</motion_platform>", f"    {udp_tag}\n  </motion_platform>", 1)
-            else:
-                continue
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write(xml)
-        except Exception:
-            pass
+            try:
+                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                    xml = f.read()
+                if f'port="{port}"' in xml and 'extradata="3"' in xml and 'enabled="true"' in xml:
+                    continue
+                udp_tag = f'<udp enabled="true" extradata="3" ip="127.0.0.1" port="{port}" delay="1" />'
+                if "<udp " in xml:
+                    xml = re.sub(r"<udp\b[^>]*/?>", udp_tag, xml, count=1)
+                elif "</motion_platform>" in xml:
+                    xml = xml.replace("</motion_platform>", f"    {udp_tag}\n  </motion_platform>", 1)
+                else:
+                    continue
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    f.write(xml)
+            except Exception:
+                pass
 
 
 class DiRTRallyUDPReader:
@@ -203,6 +225,7 @@ class DiRTRallyUDPReader:
         self._port = port
         self._sock: Optional[socket.socket] = None
         self._last_packet_time = 0.0
+        self._last_snapshot: Optional[_DiRTSnapshot] = None
         self._packet_id = 0
         self._game_name = "DiRT Rally 2.0"
         self._last_proc_check = 0.0
@@ -239,8 +262,9 @@ class DiRTRallyUDPReader:
         for _ in range(32):
             try:
                 data, _ = self._sock.recvfrom(1024)
-                if len(data) >= DIRT_PACKET_SIZE:
-                    latest_data = data[:DIRT_PACKET_SIZE]
+                # Accept extradata="0"/"1"/"2"/"3" (>= 148 bytes / 37 floats) and pad to 264 bytes
+                if len(data) >= 148:
+                    latest_data = data[:DIRT_PACKET_SIZE].ljust(DIRT_PACKET_SIZE, b"\x00")
             except BlockingIOError:
                 break
             except OSError:
@@ -248,8 +272,9 @@ class DiRTRallyUDPReader:
 
         now = time.monotonic()
         if latest_data is None:
-            if now - self._last_packet_time > 2.5:
-                return None
+            if self._last_snapshot is not None and (now - self._last_packet_time) <= 2.5:
+                return self._last_snapshot
+            self._last_snapshot = None
             return None
 
         self._last_packet_time = now
@@ -366,9 +391,9 @@ class DiRTRallyUDPReader:
         graphics.normalizedCarPosition = progress
         graphics.distanceTraveled = dist_m
         graphics.isValidLap = 1
-        graphics.carCoordinates[0] = pos_x
-        graphics.carCoordinates[1] = pos_y
-        graphics.carCoordinates[2] = pos_z
+        graphics.carCoordinates[0][0] = pos_x
+        graphics.carCoordinates[0][1] = pos_y
+        graphics.carCoordinates[0][2] = pos_z
         graphics.currentSectorIndex = 0 if progress < 0.33 else (1 if progress < 0.66 else 2)
         if graphics.currentSectorIndex == 1 and self._s1_ms > 0:
             graphics.lastSectorTime = self._s1_ms
@@ -383,4 +408,6 @@ class DiRTRallyUDPReader:
         static.maxRpm = max_rpm
         static.smVersion = self._game_name  # "DiRT Rally" or "DiRT Rally 2.0"
 
-        return _DiRTSnapshot(physics=physics, graphics=graphics, static=static)
+        snap = _DiRTSnapshot(physics=physics, graphics=graphics, static=static)
+        self._last_snapshot = snap
+        return snap
