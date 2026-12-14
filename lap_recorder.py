@@ -381,7 +381,7 @@ class LapRecorder:
         if abs(p.steerAngle) <= 1.05:
             steer_deg = float(p.steerAngle) * 270.0
 
-        # Tyre pressures FL/FR/RL/RR — ACC wheelPressure is in PSI
+        # Tyre pressures FL/FR/RL/RR - ACC wheelPressure is in PSI
         tyre_pressure = [round(float(p.wheelPressure[i]), 2) for i in range(4)]
         # Tyre temperature: try every available field, use the first that has non-zero values.
         # In ACC: tyreCoreTemperature and tyreTemp tend to be populated; tyreTempI/M/O may be zero.
@@ -548,7 +548,7 @@ class LapRecorder:
             if self._lap_cross_cooldown > 0:
                 self._lap_cross_cooldown -= 1
 
-            # Detect lap crossing — primary: completedLaps counter increment (only near S/F on native-normPos sims)
+            # Detect lap crossing - primary: completedLaps counter increment (only near S/F on native-normPos sims)
             # Fallback: normPos wrap (only if completedLaps not updating, e.g. some ACC versions or iRacing out-lap)
             lap_crossed = False
             near_sf = (norm_pos < 0.18 or norm_pos > 0.82) or active_game in (

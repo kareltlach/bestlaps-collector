@@ -1,6 +1,6 @@
 """
 UDP Telemetry reader for DiRT Rally & DiRT Rally 2.0 (Codemasters Ego Engine).
-Listens non-blocking on UDP port 20778 (dedicated DiRT port — zero conflict with F1 24/25 on 20777)
+Listens non-blocking on UDP port 20778 (dedicated DiRT port - zero conflict with F1 24/25 on 20777)
 and optionally decodes 264-byte Codemasters extradata="3" packets (66 little-endian floats).
 Maps live rally stage telemetry into ACCSnapshot so lap_recorder.py works seamlessly
 for ALL DiRT Rally and DiRT Rally 2.0 stages and cars.

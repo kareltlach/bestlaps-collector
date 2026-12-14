@@ -1,5 +1,5 @@
 """
-BESTLAPS — Fase 1: Gravador Local de Telemetria HD (Padrão MoTeC)
+BESTLAPS - Fase 1: Gravador Local de Telemetria HD (Padrão MoTeC)
 - Acumula amostras em alta frequência (até 100Hz–200Hz) por volta sem bloquear o stream ao vivo.
 - Calcula automaticamente `suspVel` (mm/s, bump/rebound) a partir da derivada de `suspTravel`.
 - Ao finalizar a volta, gera pacote `.blap.gz` (Gzip nível 6), salva cópia local em

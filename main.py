@@ -537,7 +537,7 @@ async def main() -> None:
         except OSError as exc:
             if getattr(exc, "errno", None) in (10048, 98):
                 if attempt == 0 and sys.platform == "win32":
-                    print(f"[BESTLAPS] Porta {WS_PORT} em uso — encerrando instância anterior do coletor...")
+                    print(f"[BESTLAPS] Porta {WS_PORT} em uso - encerrando instância anterior do coletor...")
                     try:
                         import subprocess as _sp
                         my_pid = os.getpid()
@@ -1259,7 +1259,7 @@ def run_gui() -> None:
 
         # Janela dedicada e responsiva (DPI-aware) para garantir que NENHUM conteúdo seja cortado
         upd_win = tk.Toplevel(root)
-        upd_win.title(f"Atualização BESTLAPS Collector — v{remote_ver}")
+        upd_win.title(f"Atualização BESTLAPS Collector - v{remote_ver}")
         upd_win.configure(bg="#09090B")
         upd_win.transient(root)
         upd_win.grab_set()
@@ -2112,9 +2112,9 @@ def run_gui() -> None:
         is_en = current_lang[0] == "en"
         modal = tk.Toplevel(root)
         modal.title(
-            "Security & Privacy Policy (GDPR / LGPD) — BESTLAPS"
+            "Security & Privacy Policy (GDPR / LGPD) - BESTLAPS"
             if is_en
-            else "Segurança & Política de Privacidade (LGPD) — BESTLAPS"
+            else "Segurança & Política de Privacidade (LGPD) - BESTLAPS"
         )
         m_w = min(620, screen_w - 40)
         m_h = min(540, screen_h - 60)
@@ -2136,9 +2136,9 @@ def run_gui() -> None:
         tk.Label(
             modal,
             text=(
-                "General Data Protection Regulation (GDPR) & LGPD — Law 13.709/2018"
+                "General Data Protection Regulation (GDPR) & LGPD - Law 13.709/2018"
                 if is_en
-                else "Lei Geral de Proteção de Dados — Lei nº 13.709/2018"
+                else "Lei Geral de Proteção de Dados - Lei nº 13.709/2018"
             ),
             font=(UI_FONT, 8),
             fg=MUTED,
@@ -2172,15 +2172,15 @@ def run_gui() -> None:
                 "data from supported racing simulators and stream it locally to your browser at "
                 "https://bestlaps.vercel.app/.\n\n"
                 "2. SUPPORTED SIMULATORS & CAPTURE PROTOCOLS\n"
-                "• Assetto Corsa Competizione (ACC) — PC · Shared Memory (200 Hz)\n"
-                "• Assetto Corsa (AC) — PC · Shared Memory (333 Hz)\n"
-                "• Automobilista 2 (AMS2) — PC · Shared Memory (400 Hz)\n"
-                "• Le Mans Ultimate (LMU) — PC · Shared Memory (200 Hz)\n"
-                "• iRacing — PC · Shared Memory synced to SessionTick (60 Hz / 360 Hz physics)\n"
-                "• RaceRoom Racing Experience (R3E) — PC · Shared Memory (200 Hz)\n"
-                "• Gran Turismo 7 (GT7) — PS5 / PS4 · Non-blocking UDP (60 Hz)\n"
-                "• F1 24 & F1 25 (EA/Codemasters) — PC / PS5 / Xbox · Non-blocking UDP (60–120 Hz)\n"
-                "• Forza Motorsport & Forza Horizon 5 / 6 — PC / Xbox · Non-blocking UDP (60 Hz)\n\n"
+                "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
+                "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
+                "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"
+                "• Le Mans Ultimate (LMU) - PC · Shared Memory (200 Hz)\n"
+                "• iRacing - PC · Shared Memory synced to SessionTick (60 Hz / 360 Hz physics)\n"
+                "• RaceRoom Racing Experience (R3E) - PC · Shared Memory (200 Hz)\n"
+                "• Gran Turismo 7 (GT7) - PS5 / PS4 · Non-blocking UDP (60 Hz)\n"
+                "• F1 24 & F1 25 (EA/Codemasters) - PC / PS5 / Xbox · Non-blocking UDP (60–120 Hz)\n"
+                "• Forza Motorsport & Forza Horizon 5 / 6 - PC / Xbox · Non-blocking UDP (60 Hz)\n\n"
                 "3. TELEMETRY DATA COLLECTED (UP TO 138 CHANNELS)\n"
                 "• Driving & Controls: Ground speed, throttle, brake, clutch, steering angle, gear, lap distance, "
                 "lap/sector times, world coordinates (X/Z) and valid/off-track flags.\n"
@@ -2204,15 +2204,15 @@ def run_gui() -> None:
                 "de telemetria dos simuladores de corrida suportados e transmiti-los localmente para o seu "
                 "navegador em https://bestlaps.vercel.app/.\n\n"
                 "2. SIMULADORES SUPORTADOS & TAXAS DE CAPTURA\n"
-                "• Assetto Corsa Competizione (ACC) — PC · Shared Memory (200 Hz)\n"
-                "• Assetto Corsa (AC) — PC · Shared Memory (333 Hz)\n"
-                "• Automobilista 2 (AMS2) — PC · Shared Memory (400 Hz)\n"
-                "• Le Mans Ultimate (LMU) — PC · Shared Memory (200 Hz)\n"
-                "• iRacing — PC · Shared Memory sincronizada ao SessionTick (60 Hz / 360 Hz física)\n"
-                "• RaceRoom Racing Experience (R3E) — PC · Shared Memory (200 Hz)\n"
-                "• Gran Turismo 7 (GT7) — PS5 / PS4 · UDP non-blocking (60 Hz)\n"
-                "• F1 24 e F1 25 (EA/Codemasters) — PC / PS5 / Xbox · UDP non-blocking (60–120 Hz)\n"
-                "• Forza Motorsport e Forza Horizon 5 / 6 — PC / Xbox · UDP non-blocking (60 Hz)\n\n"
+                "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
+                "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
+                "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"
+                "• Le Mans Ultimate (LMU) - PC · Shared Memory (200 Hz)\n"
+                "• iRacing - PC · Shared Memory sincronizada ao SessionTick (60 Hz / 360 Hz física)\n"
+                "• RaceRoom Racing Experience (R3E) - PC · Shared Memory (200 Hz)\n"
+                "• Gran Turismo 7 (GT7) - PS5 / PS4 · UDP non-blocking (60 Hz)\n"
+                "• F1 24 e F1 25 (EA/Codemasters) - PC / PS5 / Xbox · UDP non-blocking (60–120 Hz)\n"
+                "• Forza Motorsport e Forza Horizon 5 / 6 - PC / Xbox · UDP non-blocking (60 Hz)\n\n"
                 "3. DADOS DE TELEMETRIA COLETADOS (ATÉ 138 CANAIS)\n"
                 "• Pilotagem & Controles: velocidade, acelerador, freio, embreagem, ângulo do volante, marcha, "
                 "distância, tempos de volta/setores, coordenadas 3D (X/Z) e status de volta válida/off-track.\n"
@@ -2221,7 +2221,7 @@ def run_gui() -> None:
                 "slip/lockup, temperatura dos discos de freio e brake bias.\n"
                 "• Suspensão & Chassi (FL/FR/RL/RR): curso (mm) e velocidade dos amortecedores (mm/s), carga vertical (N), "
                 "ride height, aero rake, pitch, roll, forças G (lateral/longitudinal/vertical), ABS e TC.\n\n"
-                "4. SEGURANÇA, PROCESSAMENTO LOCAL & PRIVACIDADE (LGPD — Lei nº 13.709/2018)\n"
+                "4. SEGURANÇA, PROCESSAMENTO LOCAL & PRIVACIDADE (LGPD - Lei nº 13.709/2018)\n"
                 "• A comunicação ocorre exclusivamente em rede local via WebSocket (ws://localhost:8765) "
                 "com proteção anti-hijacking (Origin allowlist).\n"
                 "• O coletor NÃO lê, modifica ou transmite arquivos pessoais, senhas, câmera, microfone, "

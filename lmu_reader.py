@@ -53,7 +53,7 @@ def _decode_cstr(raw: bytes) -> str:
 
 
 # ==============================================================================
-# PART 1: NATIVE LMU SHARED MEMORY ("LMU_Data") — Official Studio 397 SDK
+# PART 1: NATIVE LMU SHARED MEMORY ("LMU_Data") - Official Studio 397 SDK
 # Reference: Le Mans Ultimate\Support\SharedMemoryInterface\
 #            InternalsPlugin.hpp (#pragma pack(push, 4)) +
 #            SharedMemoryInterface.hpp (default 64-bit MSVC packing)
@@ -949,7 +949,7 @@ class LMUSharedMemoryReader:
         g.carCoordinates[0][1] = float(v.mPos.y)
         g.carCoordinates[0][2] = float(v.mPos.z)
 
-        # Static metadata — ALWAYS truncate to 32 chars (SPageFileStatic uses c_wchar * 33!)
+        # Static metadata - ALWAYS truncate to 32 chars (SPageFileStatic uses c_wchar * 33!)
         track_name = scoring_track_name or _decode_cstr(bytes(v.mTrackName))
         car_model_native = _decode_cstr(bytes(v.mVehicleModel)) if is_native else ""
         car_name = car_model_native or _decode_cstr(bytes(v.mVehicleName))

@@ -327,7 +327,7 @@ class iRacingSharedMemoryReader:
             physics.roadTemp = self._get_var(buf, "TrackTempCrew", 0.0)
             physics.fuel = self._get_var(buf, "FuelLevel", 0.0)
 
-            # Tyres (kPa -> PSI, Celsius, wear 0..1 — exact values from iRacing only)
+            # Tyres (kPa -> PSI, Celsius, wear 0..1 - exact values from iRacing only)
             kpa_to_psi = 0.1450377
             physics.wheelPressure[0] = self._get_var(buf, "LFcoldPressure", 0.0) * kpa_to_psi
             physics.wheelPressure[1] = self._get_var(buf, "RFcoldPressure", 0.0) * kpa_to_psi

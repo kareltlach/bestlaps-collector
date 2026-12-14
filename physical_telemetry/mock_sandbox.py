@@ -1,7 +1,7 @@
 """
 Isolated Sandbox Mock Services Suite (`environment = sandbox_test`, `is_simulated = True`).
 Allows running FuelTech, Racelogic VBOX, OBD-II/UDS/J1939/CAN, and PS5/PC/Xbox mocks
-simultaneously in parallel with anomaly injection and speed control — zero risk to production.
+simultaneously in parallel with anomaly injection and speed control - zero risk to production.
 """
 
 from __future__ import annotations

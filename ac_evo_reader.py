@@ -2,9 +2,9 @@
 Assetto Corsa EVO (ACE) Shared Memory Reader.
 
 Reads the native Kunos AC EVO shared memory segments:
-  - Local\\acevo_pmf_physics  (SPageFilePhysics — identical layout to ACC)
-  - Local\\acevo_pmf_graphics (SPageFileGraphicEvo — #pragma pack(4))
-  - Local\\acevo_pmf_static   (SPageFileStaticEvo — #pragma pack(4))
+  - Local\\acevo_pmf_physics  (SPageFilePhysics - identical layout to ACC)
+  - Local\\acevo_pmf_graphics (SPageFileGraphicEvo - #pragma pack(4))
+  - Local\\acevo_pmf_static   (SPageFileStaticEvo - #pragma pack(4))
 
 Maps all fields into the standard ACCSnapshot (SPageFilePhysics, SPageFileGraphic,
 SPageFileStatic) so the BESTLAPS collector pipeline, lap recorder, and web studio

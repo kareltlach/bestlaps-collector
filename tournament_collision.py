@@ -31,7 +31,7 @@ COLLECTOR_VERSION = "2.15.0"
 
 
 # ==============================================================================
-# 1. CONFIGURAÇÃO E PERFIS POR SIMULADOR (14+ JOGOS — PC, XBOX, PS5)
+# 1. CONFIGURAÇÃO E PERFIS POR SIMULADOR (14+ JOGOS - PC, XBOX, PS5)
 # ==============================================================================
 
 @dataclass(frozen=True)

@@ -1,4 +1,4 @@
-# Privacy & Code Signing Policy — BESTLAPS Telemetry Collector
+# Privacy & Code Signing Policy - BESTLAPS Telemetry Collector
 
 - **Data Collected:** Only real-time motorsport telemetry from supported racing simulators (speed, RPM, throttle, brake, steering, tyre temps/pressures, lap/sector times).
 - **Local-First:** Telemetry is streamed locally over `ws://localhost:8765` to the authenticated BESTLAPS web application. No personal files or system credentials are ever read or transmitted.

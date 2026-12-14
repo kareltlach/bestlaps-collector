@@ -2,7 +2,7 @@
 Universal 18-Overlay Telemetry Normalizer for BESTLAPS Collector (All 14+ Simulators).
 
 Ensures every one of the 18 overlays receives complete, finite (NaN-free) fields
-across PC, Xbox, and PS5 simulators — computing derived values (G-Force, brake temps,
+across PC, Xbox, and PS5 simulators - computing derived values (G-Force, brake temps,
 fuel/lap, pit window, speed trap, max RPM, stint history, trail braking) whenever a
 simulator or console UDP stream omits a raw sensor.
 """

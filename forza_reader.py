@@ -1,5 +1,5 @@
 """
-UDP Telemetry reader for Forza Motorsport (PC & Xbox) — Dash format (311/331 bytes).
+UDP Telemetry reader for Forza Motorsport (PC & Xbox) - Dash format (311/331 bytes).
 Listens non-blocking on UDP port 5300 (configure Forza -> Settings -> Gameplay & HUD ->
 Data Out = ON, IP = your PC IP, Port = 5300, Format = Dash) and maps live telemetry
 into ACCSnapshot so lap_recorder.py works seamlessly for ALL Forza tracks and cars.

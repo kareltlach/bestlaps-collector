@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://bestlaps.pro/">
-    <img src="https://bestlaps.pro/logo-bestlaps-navbar.svg" alt="BESTLAPS — Motorsport Telemetry" width="320" />
+    <img src="https://bestlaps.pro/logo-bestlaps-navbar.svg" alt="BESTLAPS - Motorsport Telemetry" width="320" />
   </a>
 </p>
 
@@ -46,7 +46,7 @@ Unifying **14 Sim Racing titles** (PC, PlayStation & Xbox) and **real-world moto
 
 ## Overview & Key Capabilities
 
-**BESTLAPS Telemetry Collector** is the local desktop telemetry bridge powering **[bestlaps.pro](https://bestlaps.pro)**. It reads raw physics directly from simulator memory or local UDP sockets — as well as real-world race car ECUs, GNSS/IMU loggers, and CAN buses — and streams normalized, high-frequency telemetry locally over `ws://localhost:8765`.
+**BESTLAPS Telemetry Collector** is the local desktop telemetry bridge powering **[bestlaps.pro](https://bestlaps.pro)**. It reads raw physics directly from simulator memory or local UDP sockets - as well as real-world race car ECUs, GNSS/IMU loggers, and CAN buses - and streams normalized, high-frequency telemetry locally over `ws://localhost:8765`.
 
 | Capability | Specification |
 | :--- | :--- |
@@ -125,7 +125,7 @@ flowchart TB
 
 ## Supported Simulators (14 Titles)
 
-All 14 titles are detected automatically when launched — no manual game switching required.
+All 14 titles are detected automatically when launched - no manual game switching required.
 
 | # | Simulator | Platform | Protocol / Memory Map | Polling Rate | Reader Module |
 | :-: | :--- | :--- | :--- | :--- | :--- |
@@ -148,7 +148,7 @@ All 14 titles are detected automatically when launched — no manual game switch
 
 | Simulator | In-Game Settings Path | Required Configuration |
 | :--- | :--- | :--- |
-| **Gran Turismo 7** | Automatic over LAN | Same Wi-Fi/LAN as your PC — collector broadcasts heartbeat on UDP `33739` and decrypts Salsa20 packets on UDP `33740` |
+| **Gran Turismo 7** | Automatic over LAN | Same Wi-Fi/LAN as your PC - collector broadcasts heartbeat on UDP `33739` and decrypts Salsa20 packets on UDP `33740` |
 | **Forza Motorsport / FH5 & 6** | `Settings → Gameplay & HUD → Data Out` | `Data Out = ON`, `IP = <Your PC IP>`, `Port = 5300`, `Format = Dash` |
 | **F1 24 / F1 25** | `Settings → Telemetry Settings` | `UDP Telemetry = ON`, `Port = 20777`, `Format = 2024` or `2025` |
 | **DiRT Rally / DiRT Rally 2.0** | `hardware_settings_config.xml` | `<udp enabled="true" extradata="3" ip="127.0.0.1" port="20778" delay="1" />` (zero conflict with F1 on `20777`) |
@@ -157,7 +157,7 @@ All 14 titles are detected automatically when launched — no manual game switch
 
 ## Real-World Motorsport Hardware & 22 Brand Plugins
 
-The modular `physical_telemetry/` asyncio engine brings real-world cars, karts, motorcycles, drag builds, and heavy fleets into the exact same **138+ channel BESTLAPS Studio PRO** schema — enabling true **Sim-to-Real** and **Real-to-Sim** lap comparison.
+The modular `physical_telemetry/` asyncio engine brings real-world cars, karts, motorcycles, drag builds, and heavy fleets into the exact same **138+ channel BESTLAPS Studio PRO** schema - enabling true **Sim-to-Real** and **Real-to-Sim** lap comparison.
 
 ### Core Physical Collectors
 
@@ -241,7 +241,7 @@ flowchart LR
 
 ## Native WebView2 Overlays & Proximity Radar
 
-The collector includes a built-in native overlay host (`overlay_window.py`) powered by **PyWebView / Microsoft Edge WebView2** — rendering crisp, click-through transparent HUDs directly on top of borderless windowed simulators with **zero DirectX hooking** and **0% GPU capture cost**.
+The collector includes a built-in native overlay host (`overlay_window.py`) powered by **PyWebView / Microsoft Edge WebView2** - rendering crisp, click-through transparent HUDs directly on top of borderless windowed simulators with **zero DirectX hooking** and **0% GPU capture cost**.
 
 - **Per-Monitor DPI Awareness:** The collector GUI uses System DPI Aware (`1`) while `--overlay` subprocesses automatically switch to Per-Monitor DPI Aware (`2`) for sharp multi-monitor alignment.
 - **Cross-Sim Normalization (`overlay_telemetry_normalizer.py`):** Maps every simulator's unique telemetry units into a unified schema so every HUD widget (Delta Bar, Input Graph, Tyre Temps, Fuel Calculator, Custom Dash Studio layouts) behaves identically across all 14 games.
@@ -377,7 +377,7 @@ bestlaps-collector/
 
 1. **Download:** Grab the latest signed Windows binary from **[https://bestlaps.pro](https://bestlaps.pro)** or directly at **[BestLapCollector.exe](https://bestlaps.pro/downloads/BestLapCollector.exe)**.
 2. **Sign In:** Create your free account and log in at **[https://bestlaps.pro](https://bestlaps.pro)**.
-3. **Launch Collector:** Run `BestLapCollector.exe` — it starts the local WebSocket bridge (`ws://localhost:8765`) and connects automatically to your BESTLAPS browser tab.
+3. **Launch Collector:** Run `BestLapCollector.exe` - it starts the local WebSocket bridge (`ws://localhost:8765`) and connects automatically to your BESTLAPS browser tab.
 4. **Drive:** Open any of the 14 supported simulators (or connect FuelTech / VBOX / OBD-II hardware). Telemetry streams live at up to `360–400 Hz` and completed laps automatically appear in your **Garage**, **Studio PRO**, **3D Satellite Replay**, **BESTLAPS AI**, and **Rankings**.
 
 ---
@@ -454,7 +454,7 @@ This program will not transfer any information to other networked systems unless
 
 ## License & Official Links
 
-- **License:** [MIT License](LICENSE) — Copyright (c) 2026 BESTLAPS
+- **License:** [MIT License](LICENSE) - Copyright (c) 2026 BESTLAPS
 - **Official Platform:** [https://bestlaps.pro](https://bestlaps.pro)
 - **GitHub Repository:** [https://github.com/kareltlach/bestlaps-collector](https://github.com/kareltlach/bestlaps-collector)
 - **Support & Security Contact:** `bestlapsapp@gmail.com`
