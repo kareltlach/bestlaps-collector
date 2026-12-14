@@ -1060,10 +1060,29 @@ class LapRecorder:
             closure_err = math.hypot(err_x, err_z)
             if 1.5 < closure_err < 120.0:
                 denom = float(len(sorted_points) - 1)
+                has_gps_ends = (
+                    "lat" in sorted_points[0]
+                    and "lon" in sorted_points[0]
+                    and "lat" in sorted_points[-1]
+                    and "lon" in sorted_points[-1]
+                )
+                err_lat = (
+                    float(sorted_points[-1]["lat"]) - float(sorted_points[0]["lat"])
+                    if has_gps_ends
+                    else 0.0
+                )
+                err_lon = (
+                    float(sorted_points[-1]["lon"]) - float(sorted_points[0]["lon"])
+                    if has_gps_ends
+                    else 0.0
+                )
                 for idx_p, pt in enumerate(sorted_points):
                     frac = idx_p / denom
                     pt["x"] = round(float(pt["x"]) - err_x * frac, 3)
                     pt["z"] = round(float(pt["z"]) - err_z * frac, 3)
+                    if has_gps_ends and "lat" in pt and "lon" in pt:
+                        pt["lat"] = round(float(pt["lat"]) - err_lat * frac, 7)
+                        pt["lon"] = round(float(pt["lon"]) - err_lon * frac, 7)
 
         if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") or abs(track_length - 5000.0) < 0.01:
             path_len = 0.0
@@ -1109,6 +1128,7 @@ class LapRecorder:
         steward_summary["xpEligible"] = bool(self._validity_tracker.state.xp_eligible)
         race_pos = int(getattr(g, "position", 0) or 0)
 
+        track_config = _clean_str(getattr(s, "trackConfiguration", "") or "")
         lap_data = {
             "id": str(uuid.uuid4()),
             "game": self._detect_active_game(getattr(s, "smVersion", "")),
@@ -1124,6 +1144,7 @@ class LapRecorder:
             "incidentsLog": steward_summary["incidentsLog"],
             "cleanlinessScore": steward_summary["cleanlinessScore"],
             "track": track,
+            "trackConfiguration": track_config or None,
             "car": car,
             "trackLength": round(track_length, 2),
             "lapTimeMs": lap_time_ms,

@@ -28,7 +28,7 @@ from .schema import (
     VehicleProfile,
 )
 from .storage_security import EncryptedSessionBuffer
-from .vbox_collector import VboxCollector, detect_track_from_gnss
+from .vbox_collector import VboxCollector
 
 
 class PhysicalTelemetryManager:
@@ -130,9 +130,11 @@ class PhysicalTelemetryManager:
             channel_sources[mk] = "math_edge"
 
         if "gnss_lat" in cleaned and "gnss_lon" in cleaned:
-            trk = detect_track_from_gnss(cleaned["gnss_lat"], cleaned["gnss_lon"])
-            if trk:
-                self.vbox.detected_track = trk
+            self.vbox.update_gnss(
+                float(cleaned["gnss_lat"]),
+                float(cleaned["gnss_lon"]),
+                lap_length_hint_m=lap_distance_m if lap_distance_m > 300.0 else None,
+            )
 
         v_state = self.state_machine.evaluate(cleaned)
         primary_src = (
@@ -157,6 +159,7 @@ class PhysicalTelemetryManager:
             vehicle_state=v_state,
             metadata={
                 "detected_track": self.vbox.detected_track,
+                "detected_track_id": self.vbox.detected_track_id,
                 "active_sources": list(per_source.keys()),
                 "lap_number": self.sandbox.lap_number if is_simulated else self.vbox.current_lap,
             },

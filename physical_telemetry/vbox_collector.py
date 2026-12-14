@@ -6,9 +6,17 @@ incremental file tailing (offset tracking), SD/folder monitoring, and GNSS track
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from .racelogic_tracks import (
+    StartFinishGateDetector,
+    convert_vbo_lat_lon,
+    detect_racelogic_track,
+    detect_track_from_gnss,
+    get_racelogic_tracks,
+    haversine_m,
+)
 
 # Normalized mapping for common Racelogic VBOX column names (all unknown columns are preserved dynamically!)
 VBO_COLUMN_ALIASES: Dict[str, str] = {
@@ -45,30 +53,14 @@ VBO_COLUMN_ALIASES: Dict[str, str] = {
     "rpm": "rpm",
 }
 
-# Known GNSS Start/Finish Lines for automatic track detection
+# Legacy alias kept for backward compatibility; runtime lookup uses all 1,066 Racelogic circuits.
 KNOWN_GNSS_TRACKS: List[Dict[str, Any]] = [
-    {"id": "interlagos", "name": "Autódromo de Interlagos (SP)", "lat": -23.70104, "lon": -46.69702, "radius_m": 65.0},
-    {"id": "velocitta", "name": "Autódromo Velocitta (SP)", "lat": -22.29745, "lon": -46.88512, "radius_m": 65.0},
-    {"id": "goiania", "name": "Autódromo de Goiânia (GO)", "lat": -16.71612, "lon": -49.19320, "radius_m": 65.0},
-    {"id": "spa", "name": "Circuit de Spa-Francorchamps", "lat": 50.44430, "lon": 5.96520, "radius_m": 70.0},
-    {"id": "monza", "name": "Autodromo Nazionale Monza", "lat": 45.61900, "lon": 9.28120, "radius_m": 70.0},
+    {"id": "brazil-interlagos", "name": "Interlagos", "lat": -23.70104, "lon": -46.69702, "radius_m": 65.0},
+    {"id": "brazil-velocitta", "name": "Velocitta", "lat": -22.29745, "lon": -46.88512, "radius_m": 65.0},
+    {"id": "brazil-goiania", "name": "Goiania", "lat": -16.71612, "lon": -49.19320, "radius_m": 65.0},
+    {"id": "belgium-spa-francorchamps", "name": "Spa-Francorchamps", "lat": 50.44430, "lon": 5.96520, "radius_m": 70.0},
+    {"id": "italy-monza", "name": "Monza", "lat": 45.61900, "lon": 9.28120, "radius_m": 70.0},
 ]
-
-
-def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371000.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
-    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-
-
-def detect_track_from_gnss(lat: float, lon: float) -> Optional[str]:
-    for trk in KNOWN_GNSS_TRACKS:
-        if haversine_m(lat, lon, trk["lat"], trk["lon"]) <= 3500.0:
-            return str(trk["name"])
-    return None
 
 
 class VboxIncrementalParser:
@@ -132,10 +124,17 @@ class VboxIncrementalParser:
                     except ValueError:
                         continue
                     norm = VBO_COLUMN_ALIASES.get(raw_col.lower(), f"vbox_{raw_col.lower()}")
-                    # VBOX stores lat/lon in minutes (DDMM.MMMM) when abs > 180
-                    if norm in ("gnss_lat", "gnss_lon") and abs(val) > 180.0:
-                        val = val / 60.0
-                    row[norm] = round(val, 6)
+                    row[norm] = val
+                # Exact Racelogic VBOX WGS-84 conversion:
+                # Handles UK/Europe longitudes where |long_min| <= 180 AND West-positive -> East-positive!
+                if "gnss_lat" in row and "gnss_lon" in row:
+                    lat_wgs, lon_wgs = convert_vbo_lat_lon(
+                        row["gnss_lat"],
+                        row["gnss_lon"],
+                        west_positive=True,
+                    )
+                    row["gnss_lat"] = lat_wgs
+                    row["gnss_lon"] = lon_wgs
                 if row:
                     samples.append(row)
             self._offsets[key] = f.tell()
@@ -149,19 +148,44 @@ class VboxCollector:
         self.connected: bool = False
         self.watch_folders: List[str] = []
         self.detected_track: Optional[str] = None
+        self.detected_track_id: Optional[str] = None
+        self.detected_track_country: Optional[str] = None
         self.current_lap: int = 1
         self.lap_distance_m: float = 0.0
         self.parser = VboxIncrementalParser()
+        self.gate_detector = StartFinishGateDetector()
 
     def add_watch_folder(self, folder: str) -> None:
         if folder and folder not in self.watch_folders:
             self.watch_folders.append(folder)
+
+    def update_gnss(self, lat: float, lon: float, lap_length_hint_m: Optional[float] = None) -> bool:
+        """
+        Updates detected Racelogic circuit (1,066 tracks) and Start/Finish crossing state.
+        Returns True when a Start/Finish line crossing completes a lap.
+        """
+        trk = detect_racelogic_track(lat, lon, lap_length_m=lap_length_hint_m)
+        if trk:
+            self.detected_track = str(trk.get("name") or "") or self.detected_track
+            self.detected_track_id = str(trk.get("id") or "") or self.detected_track_id
+            self.detected_track_country = str(trk.get("country") or "") or self.detected_track_country
+            self.gate_detector.configure_track(trk)
+        crossed, step_m = self.gate_detector.update(lat, lon)
+        if crossed:
+            self.current_lap += 1
+            self.lap_distance_m = 0.0
+            return True
+        self.lap_distance_m += step_m
+        return False
 
     def get_status(self) -> Dict[str, Any]:
         return {
             "connected": self.connected,
             "watch_folders": self.watch_folders,
             "detected_track": self.detected_track,
+            "detected_track_id": self.detected_track_id,
+            "detected_track_country": self.detected_track_country,
+            "racelogic_tracks_count": len(get_racelogic_tracks()),
             "current_lap": self.current_lap,
             "lap_distance_m": round(self.lap_distance_m, 1),
         }
