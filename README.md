@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://bestlaps.pro/">
+    <img src="https://bestlaps.pro/logo-bestlaps-navbar.svg" alt="BESTLAPS — Motorsport Telemetry" width="320" />
+  </a>
+</p>
+
 <div align="center">
 
 # BESTLAPS Telemetry Collector
