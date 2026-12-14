@@ -94,8 +94,72 @@ class TestAutoUpdater(unittest.TestCase):
         self.assertIn("$parentPid = 1000", script)
         self.assertIn("taskkill /F /T /PID", script)
         self.assertIn("--updated-from 2.14.0", script)
+        self.assertIn("-WindowStyle Normal", script)
         # Garante que NUNCA executa a partir de $src (evita duas versões coexistindo)
         self.assertNotIn("Start-Process -FilePath $src", script)
+
+    def test_windows_powershell_helper_executes_and_replaces_binary_end_to_end(self):
+        if os.name != "nt":
+            return
+        import subprocess
+        import time
+        from auto_updater import _resolve_powershell_exe
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage_dir = os.path.join(tmpdir, "staging", "2.16.1")
+            os.makedirs(stage_dir, exist_ok=True)
+            staged_bin = os.path.join(stage_dir, "BestLapCollector_new.exe")
+            # Use a harmless .cmd file as the target so Start-Process won't launch a GUI window during tests
+            target_bin = os.path.join(tmpdir, "mock_target.cmd")
+            relaunch_marker = os.path.join(tmpdir, "relaunched.txt")
+            log_file = os.path.join(tmpdir, "logs", "updater.log")
+
+            with open(target_bin, "w", encoding="ascii") as fh:
+                fh.write("@echo OLD\r\n")
+            with open(staged_bin, "w", encoding="ascii") as fh:
+                fh.write(f"@echo %* > \"{relaunch_marker}\"\r\n")
+
+            ps1_path = os.path.join(tmpdir, "run_updater.ps1")
+            script = build_powershell_updater_script(
+                old_pid=0,
+                parent_pid=0,
+                staged_exe=staged_bin,
+                target_exe=target_bin,
+                staging_dir=stage_dir,
+                old_version="2.16.0",
+                new_version="2.16.1",
+                log_path=log_file,
+            )
+            with open(ps1_path, "w", encoding="utf-8-sig") as fh:
+                fh.write(script)
+
+            ps_exe = _resolve_powershell_exe()
+            flags = 0x08000000 | 0x00000200
+            proc = subprocess.Popen(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
+            proc.wait(timeout=15)
+
+            # Give relaunched .cmd a brief moment to write marker
+            deadline = time.time() + 5.0
+            while not os.path.exists(relaunch_marker) and time.time() < deadline:
+                time.sleep(0.1)
+
+            self.assertTrue(os.path.isfile(log_file), "updater.log was not created by PowerShell helper")
+            with open(log_file, "r", encoding="utf-8", errors="ignore") as lf:
+                log_text = lf.read()
+            self.assertIn("[HELPER] Helper iniciado", log_text)
+            self.assertIn("Substituição atômica concluída", log_text)
+            self.assertFalse(os.path.exists(f"{target_bin}.bak"))
+            self.assertFalse(os.path.exists(staged_bin))
+            self.assertTrue(os.path.isfile(relaunch_marker), "Updated binary was not auto-relaunched")
+            with open(relaunch_marker, "r", encoding="ascii") as mf:
+                self.assertIn("--updated-from 2.16.0", mf.read())
 
     def test_window_geometry_scales_safely_for_dpi_100_125_150(self):
         for dpi in (1.0, 1.25, 1.5):

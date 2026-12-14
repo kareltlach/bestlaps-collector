@@ -266,6 +266,17 @@ def atomic_replace_binary(
         return False
 
 
+def _ps_single_quote(value: str) -> str:
+    """Safely quotes a literal string for PowerShell single-quoted literals."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _resolve_powershell_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return candidate if os.path.isfile(candidate) else "powershell.exe"
+
+
 def build_powershell_updater_script(
     *,
     old_pid: int,
@@ -283,17 +294,17 @@ def build_powershell_updater_script(
     return f'''$ErrorActionPreference = "SilentlyContinue"
 $oldPid = {int(old_pid)}
 $parentPid = {int(parent_pid)}
-$src = "{staged_exe}"
-$dst = "{target_exe}"
-$bak = "{backup_exe}"
-$dir = "{target_dir}"
-$stageDir = "{staging_dir}"
-$logFile = "{log_path}"
+$src = {_ps_single_quote(staged_exe)}
+$dst = {_ps_single_quote(target_exe)}
+$bak = {_ps_single_quote(backup_exe)}
+$dir = {_ps_single_quote(target_dir)}
+$stageDir = {_ps_single_quote(staging_dir)}
+$logFile = {_ps_single_quote(log_path)}
 
 function Write-UpdLog([string]$msg) {{
   try {{
     $logDir = Split-Path -Parent $logFile
-    if ($logDir -and -not (Test-Path $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
+    if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
     $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     Add-Content -LiteralPath $logFile -Value "[$ts] [HELPER] $msg" -Encoding UTF8
   }} catch {{}}
@@ -304,10 +315,10 @@ Write-UpdLog "Helper iniciado: v{old_version} -> v{new_version} (PID=$oldPid, PP
 # 1. Aguardar encerramento do PID principal e do bootloader pai (PyInstaller --onefile)
 foreach ($p in @($oldPid, $parentPid)) {{
   if ($p -gt 0) {{
-    try {{ Wait-Process -Id $p -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}
+    try {{ Wait-Process -Id $p -Timeout 12 -ErrorAction SilentlyContinue }} catch {{}}
   }}
 }}
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 350
 
 # 2. Fallback: encerrar forçadamente se algum processo do mesmo executável ainda estiver preso
 foreach ($p in @($oldPid, $parentPid)) {{
@@ -316,18 +327,28 @@ foreach ($p in @($oldPid, $parentPid)) {{
     & taskkill /F /T /PID $p | Out-Null
   }}
 }}
-Start-Sleep -Milliseconds 500
+# Também encerra qualquer outra instância travada apontando para o mesmo caminho $dst
+try {{
+  $dstLower = $dst.ToLowerInvariant()
+  Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+    try {{ $_.Path -and $_.Path.ToLowerInvariant() -eq $dstLower }} catch {{ $false }}
+  }} | ForEach-Object {{
+    Write-UpdLog "Encerrando instância bloqueando destino: PID=$($_.Id)"
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+  }}
+}} catch {{}}
+Start-Sleep -Milliseconds 400
 
-# 3. Substituição atômica com backup .bak e rollback seguro
+# 3. Substituição atômica cross-drive com backup .bak e rollback seguro
 $replaced = $false
-for ($i = 0; $i -lt 35; $i++) {{
+for ($i = 0; $i -lt 40; $i++) {{
   try {{
     if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}
     if (Test-Path -LiteralPath $dst) {{
       Move-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction Stop
     }}
-    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
-    if (Test-Path -LiteralPath $dst) {{
+    Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+    if ((Test-Path -LiteralPath $dst) -and ((Get-Item -LiteralPath $dst).Length -gt 0)) {{
       $replaced = $true
       Write-UpdLog "Substituição atômica concluída na tentativa $($i + 1)."
       break
@@ -338,12 +359,13 @@ for ($i = 0; $i -lt 35; $i++) {{
       try {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }} catch {{}}
     }}
   }}
-  Start-Sleep -Milliseconds 400
+  Start-Sleep -Milliseconds 350
 }}
 
 # 4. Limpar backup e staging
 if ($replaced) {{
   if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}
+  if (Test-Path -LiteralPath $src) {{ Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }}
   if (Test-Path -LiteralPath $stageDir) {{ Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }}
 }} else {{
   Write-UpdLog "ERRO: Não foi possível substituir $dst. Rollback mantido."
@@ -352,7 +374,7 @@ if ($replaced) {{
   }}
 }}
 
-# 5. Limpar ambiente PyInstaller e reiniciar SEMPRE do destino oficial ($dst)
+# 5. Limpar ambiente PyInstaller e reiniciar VISIVELMENTE do destino oficial ($dst)
 $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
 Remove-Item Env:_MEIPASS -ErrorAction SilentlyContinue
 Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
@@ -364,13 +386,20 @@ if ($env:PATH) {{
   $env:PATH = ($env:PATH -split ';' | Where-Object {{ $_ -notlike '*_MEI*' }}) -join ';'
 }}
 
+Start-Sleep -Milliseconds 350
+
 if (Test-Path -LiteralPath $dst) {{
   $argList = if ($replaced) {{ "--updated-from {old_version}" }} else {{ "" }}
   Write-UpdLog "Reiniciando $dst $argList"
-  if ($argList) {{
-    Start-Process -FilePath $dst -ArgumentList $argList -WorkingDirectory $dir
-  }} else {{
-    Start-Process -FilePath $dst -WorkingDirectory $dir
+  try {{
+    if ($argList) {{
+      Start-Process -FilePath $dst -ArgumentList $argList -WorkingDirectory $dir -WindowStyle Normal
+    }} else {{
+      Start-Process -FilePath $dst -WorkingDirectory $dir -WindowStyle Normal
+    }}
+    Write-UpdLog "Processo da nova versão iniciado com sucesso."
+  }} catch {{
+    Write-UpdLog "ERRO ao iniciar nova versão via Start-Process: $($_.Exception.Message)"
   }}
 }}
 
@@ -431,18 +460,34 @@ def launch_external_updater(
             p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
         )
 
+    ps_exe = _resolve_powershell_exe()
     ps_args = f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"'
     if needs_elevation and os.name == "nt":
         import ctypes
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", ps_args, None, 0)
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", ps_exe, ps_args, None, 0)
+        if int(rc) <= 32:
+            raise RuntimeError(f"Não foi possível elevar permissão para substituir o executável (ShellExecute={rc}).")
     else:
-        # CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
-        flags = (0x08000000 | 0x00000008 | 0x00000200) if os.name == "nt" else 0
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
+        # IMPORTANT: NEVER combine CREATE_NO_WINDOW (0x08000000) with DETACHED_PROCESS (0x00000008)!
+        # On Windows CreateProcessW, combining both causes powershell.exe to exit silently without running the script.
+        # Use CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP + DEVNULL stdio so it runs cleanly from runw.exe (console=False).
+        flags = (0x08000000 | 0x00000200) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
             env=clean_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             creationflags=flags,
             close_fds=True,
         )
+        # Brief sanity check: if PowerShell somehow exited immediately with an error, fallback to ShellExecuteW
+        time.sleep(0.18)
+        if proc.poll() is not None and os.name == "nt":
+            append_updater_log(
+                f"Popen retornou cedo (rc={proc.returncode}); acionando fallback ShellExecuteW.", log_file
+            )
+            import ctypes
+            ctypes.windll.shell32.ShellExecuteW(None, "open", ps_exe, ps_args, None, 0)
     append_updater_log(f"Helper externo disparado: {ps1_path} (elevation={needs_elevation})", log_file)
     return ps1_path

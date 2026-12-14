@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.16.0"
+COLLECTOR_VERSION = "2.16.1"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = True
@@ -683,6 +683,44 @@ def run_gui() -> None:
         pady=2,
     ).pack(side="left", padx=(4, 0))
 
+    # Detect relaunch right after an automatic self-update (--updated-from <old_version>)
+    _updated_from_ver = ""
+    try:
+        if "--updated-from" in sys.argv:
+            _uf_idx = sys.argv.index("--updated-from")
+            if _uf_idx + 1 < len(sys.argv):
+                _updated_from_ver = str(sys.argv[_uf_idx + 1]).strip()
+    except Exception:
+        _updated_from_ver = ""
+
+    if _updated_from_ver:
+        # Ensure the freshly updated window always opens visibly in the foreground
+        def _bring_updated_window_to_front() -> None:
+            try:
+                root.deiconify()
+                root.state("normal")
+                root.attributes("-topmost", True)
+                root.lift()
+                root.focus_force()
+                root.after(700, lambda: root.attributes("-topmost", False))
+            except Exception:
+                pass
+
+        root.after(120, _bring_updated_window_to_front)
+        _upd_ok_bar = tk.Frame(root, bg="#052E16", highlightbackground="#22C55E", highlightthickness=1)
+        _upd_ok_bar.pack(fill="x", padx=16, pady=(6, 0))
+        tk.Label(
+            _upd_ok_bar,
+            text=f"✓ Atualização concluída automaticamente: v{_updated_from_ver} → v{COLLECTOR_VERSION}",
+            font=(UI_FONT, 8, "bold"),
+            fg="#4ADE80",
+            bg="#052E16",
+            padx=10,
+            pady=5,
+            anchor="w",
+        ).pack(fill="x")
+        root.after(9000, lambda: _upd_ok_bar.destroy() if _upd_ok_bar.winfo_exists() else None)
+
     # Detect local LAN IP so PS5 / Xbox players know where to point UDP telemetry (F1: 20777, Forza: 5300, GT7: Auto)
     lan_ip = "127.0.0.1"
     try:
@@ -1184,13 +1222,19 @@ def run_gui() -> None:
         justify="left",
     ).pack(anchor="w", pady=(2, 0))
 
-    def _start_self_update() -> None:
+    update_modal_open: list[bool] = [False]
+    update_auto_triggered: list[bool] = [False]
+
+    def _start_self_update(auto_start: bool = True) -> None:
         from auto_updater import (
             compute_update_window_geometry,
             download_to_staging,
             launch_external_updater,
             append_updater_log,
         )
+
+        if update_modal_open[0]:
+            return
 
         url = update_info.get("url") or "https://bestlaps.pro/downloads/BestLapCollector.exe"
         remote_ver = str(update_info.get("version") or "nova").strip()
@@ -1199,8 +1243,19 @@ def run_gui() -> None:
         notes_txt = str(update_info.get("notes") or "Melhorias de desempenho, estabilidade e compatibilidade.").strip()
 
         if not getattr(sys, "frozen", False):
-            webbrowser.open(url)
+            if not auto_start:
+                webbrowser.open(url)
             return
+
+        update_modal_open[0] = True
+
+        # Bring main window up so user clearly sees the automatic update progress
+        try:
+            root.deiconify()
+            root.state("normal")
+            root.lift()
+        except Exception:
+            pass
 
         # Janela dedicada e responsiva (DPI-aware) para garantir que NENHUM conteúdo seja cortado
         upd_win = tk.Toplevel(root)
@@ -1209,6 +1264,20 @@ def run_gui() -> None:
         upd_win.transient(root)
         upd_win.grab_set()
         upd_win.resizable(True, True)
+        upd_win.lift()
+        try:
+            upd_win.focus_force()
+        except Exception:
+            pass
+
+        def _on_close_upd() -> None:
+            update_modal_open[0] = False
+            try:
+                upd_win.destroy()
+            except Exception:
+                pass
+
+        upd_win.protocol("WM_DELETE_WINDOW", _on_close_upd)
 
         try:
             dpi_scale = float(root.winfo_fpixels("1i")) / 96.0
@@ -1230,8 +1299,8 @@ def run_gui() -> None:
         hdr.pack(fill="x", pady=(0, 10))
         tk.Label(
             hdr,
-            text="ATUALIZAÇÃO DO COLETOR BESTLAPS",
-            font=(UI_FONT, 12, "bold"),
+            text="ATUALIZAÇÃO AUTOMÁTICA BESTLAPS COLLECTOR",
+            font=(UI_FONT, 11, "bold"),
             fg="#F8FAFC",
             bg="#09090B",
         ).pack(anchor="w")
@@ -1250,7 +1319,7 @@ def run_gui() -> None:
         notes_scroll.pack(side="right", fill="y")
         notes_box = tk.Text(
             notes_frame,
-            height=5,
+            height=4,
             wrap="word",
             bg="#111114",
             fg="#CBD5E1",
@@ -1265,37 +1334,70 @@ def run_gui() -> None:
         notes_box.pack(fill="both", expand=True)
         notes_scroll.configure(command=notes_box.yview)
 
-        # Status + Barra de Progresso Visual (0% -> 100%)
-        status_var = tk.StringVar(value="Pronto para baixar e instalar com verificação SHA-256.")
-        metrics_var = tk.StringVar(value="")
+        # Status + Porcentagem grande + Barra de Progresso Visual (0% -> 100%)
+        status_var = tk.StringVar(value=f"Iniciando download da versão v{remote_ver}...")
+        pct_var = tk.StringVar(value="0%")
+        metrics_var = tk.StringVar(value="Conectando a bestlaps.pro...")
+
+        status_row = tk.Frame(container, bg="#09090B")
+        status_row.pack(fill="x", pady=(0, 6))
         tk.Label(
-            container,
+            status_row,
             textvariable=status_var,
             font=(UI_FONT, 9, "bold"),
             fg="#E2E8F0",
             bg="#09090B",
             anchor="w",
-            wraplength=max(320, w - 60),
+            wraplength=max(260, w - 140),
             justify="left",
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(side="left", fill="x", expand=True)
+        pct_lbl = tk.Label(
+            status_row,
+            textvariable=pct_var,
+            font=("Consolas", 16, "bold"),
+            fg="#38BDF8",
+            bg="#09090B",
+            anchor="e",
+            padx=4,
+        )
+        pct_lbl.pack(side="right")
 
-        bar_bg = tk.Canvas(container, height=18, bg="#18181B", highlightthickness=1, highlightbackground="#27272A")
-        bar_bg.pack(fill="x", pady=(0, 4))
-        bar_fill = bar_bg.create_rectangle(0, 0, 0, 18, fill="#22C55E", width=0)
+        bar_bg = tk.Canvas(container, height=24, bg="#18181B", highlightthickness=1, highlightbackground="#27272A")
+        bar_bg.pack(fill="x", pady=(0, 6))
+        bar_fill = bar_bg.create_rectangle(0, 0, 0, 24, fill="#38BDF8", width=0)
+        bar_text = bar_bg.create_text(10, 12, text="0%", fill="#F8FAFC", font=("Consolas", 9, "bold"))
+        bar_state: dict[str, Any] = {"pct": 0, "color": "#38BDF8"}
 
-        def _set_bar(pct: int, color: str = "#22C55E") -> None:
+        def _redraw_bar(_evt=None) -> None:
             try:
-                bw = max(1, bar_bg.winfo_width())
-                fw = int(bw * max(0, min(100, pct)) / 100)
-                bar_bg.coords(bar_fill, 0, 0, fw, 18)
-                bar_bg.itemconfig(bar_fill, fill=color)
+                if not bar_bg.winfo_exists():
+                    return
+                bw = max(bar_bg.winfo_width(), bar_bg.winfo_reqwidth(), 320)
+                pct_val = max(0, min(100, int(bar_state["pct"])))
+                fw = int(bw * pct_val / 100)
+                bar_bg.coords(bar_fill, 0, 0, fw, 24)
+                bar_bg.itemconfig(bar_fill, fill=bar_state["color"])
+                bar_bg.coords(bar_text, bw // 2, 12)
+                bar_bg.itemconfig(bar_text, text=f"{pct_val}%")
             except Exception:
                 pass
+
+        bar_bg.bind("<Configure>", _redraw_bar)
+
+        def _set_bar(pct: int, color: str = "#38BDF8") -> None:
+            bar_state["pct"] = max(0, min(100, int(pct)))
+            bar_state["color"] = color
+            pct_var.set(f"{bar_state['pct']}%")
+            try:
+                pct_lbl.configure(fg=color)
+            except Exception:
+                pass
+            _redraw_bar()
 
         tk.Label(
             container,
             textvariable=metrics_var,
-            font=(UI_FONT, 8),
+            font=("Consolas", 8),
             fg="#94A3B8",
             bg="#09090B",
             anchor="w",
@@ -1317,7 +1419,7 @@ def run_gui() -> None:
             padx=12,
             pady=8,
             cursor="hand2",
-            command=upd_win.destroy,
+            command=_on_close_upd,
         )
         cancel_btn.pack(side="left")
 
@@ -1340,13 +1442,28 @@ def run_gui() -> None:
             action_btn.configure(state="disabled", text="Atualizando...")
             cancel_btn.configure(state="disabled")
             update_btn.configure(state="disabled")
+            _set_bar(0, "#38BDF8")
+            status_var.set(f"Baixando atualização v{remote_ver}... (0%)")
+            metrics_var.set("Conectando ao servidor bestlaps.pro...")
 
             def _worker() -> None:
+                import time as _t
+                last_ui_ts = [0.0]
+                last_ui_pct = [-1]
                 try:
                     def _on_prog(pr) -> None:
+                        now_m = _t.monotonic()
+                        if pr.percent == last_ui_pct[0] and (now_m - last_ui_ts[0]) < 0.08 and pr.percent < 100:
+                            return
+                        last_ui_ts[0] = now_m
+                        last_ui_pct[0] = pr.percent
                         dl_mb = pr.downloaded_bytes / (1024.0 * 1024.0)
                         tot_mb = pr.total_bytes / (1024.0 * 1024.0) if pr.total_bytes > 0 else 0.0
-                        txt = f"{pr.percent}%  •  {dl_mb:.1f} MB / {tot_mb:.1f} MB  •  {pr.speed_mbps:.2f} MB/s" if tot_mb > 0 else f"{dl_mb:.1f} MB baixados"
+                        txt = (
+                            f"{pr.percent}%  •  {dl_mb:.1f} MB / {tot_mb:.1f} MB  •  {pr.speed_mbps:.2f} MB/s"
+                            if tot_mb > 0
+                            else f"{dl_mb:.1f} MB baixados  •  {pr.speed_mbps:.2f} MB/s"
+                        )
                         root.after(0, lambda p=pr.percent, m=txt: (
                             _set_bar(p, "#38BDF8"),
                             status_var.set(f"Baixando atualização v{remote_ver}... ({p}%)"),
@@ -1359,7 +1476,7 @@ def run_gui() -> None:
                             root.after(0, lambda: (
                                 _set_bar(100, "#A855F7"),
                                 status_var.set("Verificando integridade criptográfica (SHA-256)..."),
-                                metrics_var.set("Validando assinatura PE e hash oficial da release"),
+                                metrics_var.set("Validando executável Windows e hash oficial da release"),
                                 update_btn_var.set("Verificando SHA-256..."),
                             ))
 
@@ -1375,8 +1492,8 @@ def run_gui() -> None:
 
                     root.after(0, lambda: (
                         _set_bar(100, "#22C55E"),
-                        status_var.set("Fechando serviços e substituindo versão anterior..."),
-                        metrics_var.set(f"SHA-256 OK ({verified_sha[:16]}...) • O coletor será reiniciado em instantes."),
+                        status_var.set(f"Instalando v{remote_ver} e reiniciando automaticamente..."),
+                        metrics_var.set(f"SHA-256 OK ({verified_sha[:16]}...) • O coletor reabrirá sozinho na v{remote_ver}."),
                         update_btn_var.set("Instalando e reiniciando..."),
                     ))
 
@@ -1384,6 +1501,13 @@ def run_gui() -> None:
                     global RUNNING
                     RUNNING = False
                     append_updater_log(f"Encerrando serviços locais para troca atômica v{COLLECTOR_VERSION} -> v{remote_ver}")
+
+                    # Encerra overlays filhos para liberar arquivos/handles antes da troca
+                    for _ovp in list(OVERLAY_PROCS):
+                        try:
+                            _ovp.terminate()
+                        except Exception:
+                            pass
 
                     exe_path = os.path.abspath(sys.executable)
                     launch_external_updater(
@@ -1395,6 +1519,11 @@ def run_gui() -> None:
 
                     def _clean_exit() -> None:
                         try:
+                            if tray_icon_ref[0] is not None:
+                                tray_icon_ref[0].stop()
+                        except Exception:
+                            pass
+                        try:
                             upd_win.destroy()
                         except Exception:
                             pass
@@ -1404,9 +1533,10 @@ def run_gui() -> None:
                             pass
                         os._exit(0)
 
-                    root.after(350, _clean_exit)
+                    root.after(300, _clean_exit)
                 except Exception as exc:
                     err_msg = str(exc) or "Falha inesperada durante a atualização."
+                    append_updater_log(f"ERRO worker de atualização: {err_msg}")
                     root.after(0, lambda m=err_msg: (
                         _set_bar(100, "#EF4444"),
                         status_var.set(f"Erro na atualização: {m}"),
@@ -1420,6 +1550,8 @@ def run_gui() -> None:
             threading.Thread(target=_worker, daemon=True).start()
 
         action_btn.configure(command=_run_update_worker)
+        if auto_start:
+            upd_win.after(180, _run_update_worker)
 
     update_btn = tk.Button(
         update_banner,
@@ -1510,6 +1642,8 @@ def run_gui() -> None:
                             command=_start_self_update,
                         )
                     if UPDATE_REQUIRED:
+                        if manual and getattr(sys, "frozen", False):
+                            root.after(80, lambda: _start_self_update(auto_start=True))
                         return
                     UPDATE_REQUIRED = True
                     RECORDING_ENABLED = False
@@ -1534,6 +1668,11 @@ def run_gui() -> None:
                     cur_w = root.winfo_width()
                     if req_h > root.winfo_height():
                         root.geometry(f"{cur_w}x{min(req_h + 12, root.winfo_screenheight() - 60)}")
+                    # Inicia a atualização automática com barra de progresso e porcentagem imediatamente
+                    if getattr(sys, "frozen", False) and (manual or not update_auto_triggered[0]):
+                        update_auto_triggered[0] = True
+                        delay_ms = 80 if manual else 1600
+                        root.after(delay_ms, lambda: _start_self_update(auto_start=True))
 
                 root.after(0, _show_banner)
                 return True
