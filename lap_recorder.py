@@ -969,14 +969,27 @@ class LapRecorder:
 
         track = _clean_str(s.track) or "unknown_track"
         car = _clean_str(s.carModel) or "unknown_car"
+        track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
         last_pt_time = int(self._points[-1]["timeMs"]) if self._points else 0
+        # Sub-millisecond Start/Finish crossing extrapolation when falling back to point timestamps
+        extrapolated_last_ms = last_pt_time
+        if self._points:
+            last_pt = self._points[-1]
+            last_np = float(last_pt.get("normPos", 0.0) or 0.0)
+            last_spd_kmh = float(last_pt.get("speed", 0.0) or 0.0)
+            if 0.90 <= last_np < 0.9999 and last_spd_kmh > 5.0:
+                rem_m = (1.0 - last_np) * track_length
+                extra_ms = (rem_m / (last_spd_kmh / 3.6)) * 1000.0
+                if 0.0 < extra_ms < 1500.0:
+                    extrapolated_last_ms = int(round(last_pt_time + extra_ms))
+
         if force_time_ms and force_time_ms > 0:
-            lap_time_ms = int(force_time_ms)
+            lap_time_ms = int(round(force_time_ms))
         else:
             lap_time_ms = (
                 int(g.iLastTime)
                 if MIN_VALID_LAP_MS <= int(g.iLastTime) < 3_600_000
-                else last_pt_time
+                else extrapolated_last_ms
             )
 
         # Universal hard guard against ghost / micro-laps (< 15.0s or < 50 moving samples)
@@ -987,9 +1000,8 @@ class LapRecorder:
                 f"pts={len(self._points)} track={track}"
             )
             return None
-        track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
 
-        # Ensure sector times sum consistently
+        # Ensure sector times sum consistently with millisecond precision
         s1, s2, s3 = self._sector_times_ms
         # ACC/AC publish lastSectorTime as CUMULATIVE splits (S1, S1+S2): convert to individual sectors
         if s1 > 0 and s2 > s1 and (lap_time_ms - s2) > 0:
@@ -998,11 +1010,41 @@ class LapRecorder:
                 s2 = cum2 - s1
                 s3 = lap_time_ms - cum2
         if s1 > 0 and s2 > 0 and s3 <= 0:
-            s3 = max(0, lap_time_ms - s1 - s2)
+            s3 = max(1, lap_time_ms - s1 - s2)
         elif s1 == 0 or s2 == 0 or s3 == 0:
-            s1 = int(lap_time_ms * 0.33)
-            s2 = int(lap_time_ms * 0.34)
-            s3 = lap_time_ms - s1 - s2
+            # Interpolate exact millisecond S1/S2/S3 from recorded telemetry distance instead of coarse 33/34/33%
+            def _interp_ms_at_ratio(pts_list: List[Dict[str, Any]], ratio01: float) -> Optional[int]:
+                if len(pts_list) < 6:
+                    return None
+                d0 = float(pts_list[0].get("dist", 0.0) or 0.0)
+                d_end = float(pts_list[-1].get("dist", 0.0) or 0.0)
+                t0 = float(pts_list[0].get("timeMs", 0.0) or 0.0)
+                t_end = float(pts_list[-1].get("timeMs", 0.0) or 0.0)
+                if d_end - d0 < 50.0 or t_end - t0 < 500.0:
+                    return None
+                target_d = d0 + ratio01 * (d_end - d0)
+                scale = float(lap_time_ms) / max(1.0, t_end - t0)
+                for idx_i in range(1, len(pts_list)):
+                    da = float(pts_list[idx_i - 1].get("dist", 0.0) or 0.0)
+                    db = float(pts_list[idx_i].get("dist", 0.0) or 0.0)
+                    if db >= target_d:
+                        ta = float(pts_list[idx_i - 1].get("timeMs", 0.0) or 0.0)
+                        tb = float(pts_list[idx_i].get("timeMs", 0.0) or 0.0)
+                        frac = (target_d - da) / (db - da) if (db - da) > 1e-6 else 0.0
+                        frac = max(0.0, min(1.0, frac))
+                        return int(round(((ta + (tb - ta) * frac) - t0) * scale))
+                return None
+
+            t_s1 = _interp_ms_at_ratio(self._points, 1.0 / 3.0)
+            t_s2 = _interp_ms_at_ratio(self._points, 2.0 / 3.0)
+            if t_s1 is not None and t_s2 is not None and 0 < t_s1 < t_s2 < lap_time_ms:
+                s1 = t_s1
+                s2 = t_s2 - t_s1
+                s3 = max(1, lap_time_ms - s1 - s2)
+            else:
+                s1 = int(round(lap_time_ms / 3.0))
+                s2 = int(round((lap_time_ms * 2.0) / 3.0)) - s1
+                s3 = max(1, lap_time_ms - s1 - s2)
 
         # Keep exact chronological trajectory (strip only S/F wrap-around boundary glitches)
         cleaned_points: List[Dict[str, Any]] = []
