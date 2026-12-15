@@ -103,7 +103,7 @@ class LapRecorder:
         self._pit_service_accum_ms: int = 0
         self._pit_box_point: Optional[Dict[str, float]] = None
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
-        self._hd_recorder = HdLapRecorder(target_hz=200)
+        self._hd_recorder = HdLapRecorder(target_hz=400)
         self._incident_detector = IncidentDetector()
         self._validity_tracker = LapValidityTracker()
         # Universal Tournament Collision & Clean-Race Scoring Engine (desacoplado, non-blocking)
@@ -405,26 +405,26 @@ class LapRecorder:
         fuel_level = round(float(p.fuel), 3)
 
         live_point = {
-            "dist": round(lap_distance, 3),
-            "normPos": round(norm_pos, 6),
+            "dist": round(lap_distance, 4),
+            "normPos": round(norm_pos, 7),
             "timeMs": int(g.iCurrentTime),
-            "speed": round(float(p.speedKmh), 2),
-            "gas": round(float(p.gas) * 100.0, 2),
-            "brake": round(float(p.brake) * 100.0, 2),
-            "steer": round(steer_deg, 2),
+            "speed": round(float(p.speedKmh), 3),
+            "gas": round(float(p.gas) * 100.0, 3),
+            "brake": round(float(p.brake) * 100.0, 3),
+            "steer": round(steer_deg, 3),
             "gear": gear,
             "rpm": int(p.rpms),
-            "latG": round(float(p.accG[0]), 3),
-            "longG": round(float(p.accG[2]), 3),
+            "latG": round(float(p.accG[0]), 4),
+            "longG": round(float(p.accG[2]), 4),
             "abs": 1 if (p.abs > 0.0 or p.absInAction > 0) else 0,
             "tc": 1 if (p.tc > 0.0 or p.tcinAction > 0) else 0,
-            "x": round(coord_x, 3),
-            "z": round(coord_z, 3),
+            "x": round(coord_x, 4),
+            "z": round(coord_z, 4),
             # --- new fields ---
             "tyrePressure": tyre_pressure,   # [FL, FR, RL, RR] PSI
             "tyreTemp": tyre_temp,           # [FL, FR, RL, RR] °C (surface avg)
             "tyreTempIMO": tyre_temp_imo,    # [[I,M,O], ...] °C per wheel
-            "tyreWear": [round(float(p.tyreWear[i]), 2) for i in range(4)],
+            "tyreWear": [round(float(p.tyreWear[i]), 3) for i in range(4)],
             "fuel": fuel_level,              # litres remaining
         }
 
@@ -434,9 +434,9 @@ class LapRecorder:
             gps_lat = float(getattr(g, "gpsLat", 0.0) or 0.0)
             gps_lon = float(getattr(g, "gpsLon", 0.0) or 0.0)
             if (abs(gps_lat) > 1e-6 or abs(gps_lon) > 1e-6) and abs(gps_lat) <= 90.0 and abs(gps_lon) <= 180.0:
-                live_point["lat"] = round(gps_lat, 7)
-                live_point["lon"] = round(gps_lon, 7)
-                live_point["alt"] = round(float(getattr(g, "gpsAlt", 0.0) or 0.0), 2)
+                live_point["lat"] = round(gps_lat, 8)
+                live_point["lon"] = round(gps_lon, 8)
+                live_point["alt"] = round(float(getattr(g, "gpsAlt", 0.0) or 0.0), 3)
         except Exception:
             pass
 
@@ -690,8 +690,8 @@ class LapRecorder:
 
             # Avoid appending a stale end-of-previous-lap point (>85%) as the first point of a brand-new lap
             # (happens in iRacing when LapCompleted increments 1 tick before LapDistPct wraps to 0.0)
-            # Strict frame/tick deduplication (zero duplicated frames regardless of polling Hz)
-            frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 6), round(coord_x, 2), round(coord_z, 2))
+            # Strict frame/tick deduplication at millimeter resolution (zero gaps even in tight slow hairpins)
+            frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 7), round(coord_x, 4), round(coord_z, 4))
             is_new_frame = frame_sig != self._last_recorded_frame_sig
             if (
                 is_new_frame

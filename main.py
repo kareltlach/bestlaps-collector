@@ -29,7 +29,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.16.1"
+COLLECTOR_VERSION = "2.16.2"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz recording (0% GPU, <0.5% CPU) + 360Hz _ST channels on iRacing.0
 RECORDING_ENABLED = True
@@ -319,14 +319,14 @@ async def broadcast(message: dict) -> None:
 SIM_POLL_HZ_PROFILES: dict[str, int] = {
     "AMS2": 400,
     "AC": 333,
-    "ACC": 200,
-    "LMU": 200,
-    "RaceRoom": 200,
-    "DiRT Rally": 60,
-    "DiRT Rally 2.0": 60,
+    "ACC": 250,
+    "LMU": 250,
+    "RaceRoom": 250,
+    "DiRT Rally": 120,
+    "DiRT Rally 2.0": 120,
     "AC EVO": 333,
     "AC Rally": 333,
-    "iRacing": 120,   # Polls at 120Hz synced to SessionTick (60Hz native, zero missed ticks)
+    "iRacing": 180,   # 3x oversampling synced to SessionTick (60Hz native, zero missed ticks)
     "GT7": 240,       # Non-blocking UDP drain (60-120Hz native)
     "F1": 240,
     "F1 23": 240,
@@ -371,6 +371,7 @@ async def telemetry_loop() -> None:
     tick_interval = 1.0 / current_poll_hz
     status_counter = 0
     last_broadcast_ts = 0.0
+    next_tick_ts = time.perf_counter()
     high_res_enabled = _enable_win_high_res_timer()
 
     print(f"[BESTLAPS COLLECTOR v{COLLECTOR_VERSION}] High-Res Timer={high_res_enabled} · Auto-Detect Polling Ready")
@@ -437,9 +438,9 @@ async def telemetry_loop() -> None:
             tick_interval = 1.0 / current_poll_hz
             print(f"[POLLING] {ACTIVE_GAME or 'SIM'} -> {current_poll_hz} Hz ({tick_interval * 1000:.2f}ms)")
 
-        # Broadcast live telemetry at fixed ~20Hz (50ms) regardless of 200-400Hz internal capture
+        # Broadcast live telemetry non-blocking at ~30Hz (33ms) so WS I/O NEVER stalls 180-400Hz capture
         now_perf = time.perf_counter()
-        if now_perf - last_broadcast_ts >= 0.05:
+        if now_perf - last_broadcast_ts >= 0.033:
             last_broadcast_ts = now_perf
             try:
                 from radar_engine import build_radar_payload
@@ -480,14 +481,16 @@ async def telemetry_loop() -> None:
                 telemetry_loop._overlay_normalizer.normalize(live, now_ts=now_perf)
             except Exception:
                 pass
-            await broadcast(
-                {
-                    "type": "live",
-                    "connected": True,
-                    "inTrack": ACC_IN_TRACK,
-                    "recording": RECORDING_ENABLED,
-                    "data": live,
-                }
+            asyncio.create_task(
+                broadcast(
+                    {
+                        "type": "live",
+                        "connected": True,
+                        "inTrack": ACC_IN_TRACK,
+                        "recording": RECORDING_ENABLED,
+                        "data": live,
+                    }
+                )
             )
 
         if result["completed_lap"] is not None and RECORDING_ENABLED:
@@ -504,8 +507,12 @@ async def telemetry_loop() -> None:
             )
 
         status_counter += 1
-        elapsed = time.perf_counter() - loop_start
-        sleep_time = tick_interval - elapsed
+        # Drift-free fixed-phase scheduling (eliminates cumulative sleep drift & frame gaps)
+        now_after = time.perf_counter()
+        next_tick_ts += tick_interval
+        if next_tick_ts < now_after - (tick_interval * 4.0):
+            next_tick_ts = now_after
+        sleep_time = next_tick_ts - now_after
         if sleep_time > 0.0005:
             await asyncio.sleep(sleep_time)
         else:
