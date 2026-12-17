@@ -1153,6 +1153,27 @@ class LapRecorder:
                         pt["lat"] = round(float(pt["lat"]) - err_lat * frac, 7)
                         pt["lon"] = round(float(pt["lon"]) - err_lon * frac, 7)
 
+            # For legacy iRacing tracks without live 60Hz Lat/Lon/Alt (all alt == 0), dead-reckoning starts at
+            # (0, 0) in the pit box instead of TrackLatitude/TrackLongitude. Recenter the lap's bounding-box
+            # center onto (0, 0) = (TrackLatitude, TrackLongitude) so it lands directly over the Google Maps asphalt!
+            all_zero_alt = all(abs(float(pt.get("alt", 0.0) or 0.0)) < 1e-4 for pt in sorted_points)
+            has_gps_all = all("lat" in pt and "lon" in pt for pt in sorted_points)
+            if all_zero_alt and has_gps_all:
+                xs = [float(pt["x"]) for pt in sorted_points]
+                zs = [float(pt["z"]) for pt in sorted_points]
+                cx = (min(xs) + max(xs)) * 0.5
+                cz = (min(zs) + max(zs)) * 0.5
+                if 5.0 < math.hypot(cx, cz) < 400.0:
+                    ref_lat = float(sorted_points[0]["lat"])
+                    cos_o = max(1e-6, math.cos(math.radians(ref_lat)))
+                    d_lat = cz / 111320.0
+                    d_lon = -cx / (111320.0 * cos_o)
+                    for pt in sorted_points:
+                        pt["x"] = round(float(pt["x"]) - cx, 3)
+                        pt["z"] = round(float(pt["z"]) - cz, 3)
+                        pt["lat"] = round(float(pt["lat"]) + d_lat, 7)
+                        pt["lon"] = round(float(pt["lon"]) + d_lon, 7)
+
         if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") or abs(track_length - 5000.0) < 0.01:
             path_len = 0.0
             for idx_p in range(1, len(sorted_points)):
