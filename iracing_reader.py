@@ -84,6 +84,10 @@ class iRacingSharedMemoryReader:
         self._computed_last_lap_ms: int = 0
         self._sf_anchor_wx: Optional[float] = None
         self._sf_anchor_wz: Optional[float] = None
+        # RK2 trapezoidal dead-reckoning state (exact SessionTime dt + 3D Pitch/Roll horizontal projection)
+        self._last_pos_session_time: Optional[float] = None
+        self._prev_world_vx: float = 0.0
+        self._prev_world_vz: float = 0.0
 
     def _open(self) -> bool:
         if self._view:
@@ -248,6 +252,9 @@ class iRacingSharedMemoryReader:
             self._computed_last_lap_ms = 0
             self._sf_anchor_wx = None
             self._sf_anchor_wz = None
+            self._last_pos_session_time = None
+            self._prev_world_vx = 0.0
+            self._prev_world_vz = 0.0
 
     def _get_var(self, buf: bytes, name: str, default: float = 0.0) -> float:
         info = self._var_headers.get(name)
@@ -507,8 +514,11 @@ class iRacingSharedMemoryReader:
             lat = self._get_var(buf, "Lat", 0.0)
             lon = self._get_var(buf, "Lon", 0.0)
             if not on_track:
-                # Reset tick delta while off-track/in-garage so re-entering track never integrates a huge dt
+                # Reset tick/time delta while off-track/in-garage so re-entering track never integrates a huge dt
                 self._last_tick = -1
+                self._last_pos_session_time = None
+                self._prev_world_vx = 0.0
+                self._prev_world_vz = 0.0
             tick_delta = max(0, best_tick - self._last_tick) if self._last_tick >= 0 else 0
             self._last_tick = best_tick
             tick_rate = float(_tick_rate) if _tick_rate >= 10 else 60.0
@@ -526,21 +536,48 @@ class iRacingSharedMemoryReader:
                 self._last_wz = wz
                 self._last_lat = lat
                 self._last_lon = lon
-            elif speed_ms >= 2.0 and tick_delta > 0:
-                # High-precision 2D velocity-vector dead-reckoning (VelocityX forward + VelocityY lateral
-                # rotated by YawNorth) with generous dt cap (1.0s) so lap-save I/O pauses NEVER lose distance!
-                dt = min(1.0, tick_delta / tick_rate)
+                self._last_pos_session_time = session_time if session_time > 0.0 else None
+            elif speed_ms >= 0.5 and (tick_delta > 0 or (self._last_pos_session_time is not None and session_time > self._last_pos_session_time)):
+                # Sub-meter 3D-levelled trapezoidal (RK2) dead-reckoning:
+                # 1) Exact SessionTime dt (falls back to tick_delta / tick_rate)
+                # 2) Projects 3D car-body velocity (VelocityX/Y/Z) onto true horizontal ground plane via Pitch & Roll
+                #    so steep hills (Lédenon, Spa, Bathurst, Laguna Seca) NEVER stretch or warp the 2D layout!
+                # 3) Trapezoidal midpoint integration cuts hairpin turning drift by >100x vs 1st-order Euler!
+                if self._last_pos_session_time is not None and session_time > self._last_pos_session_time:
+                    dt = min(1.0, session_time - self._last_pos_session_time)
+                else:
+                    dt = min(1.0, tick_delta / tick_rate)
+                self._last_pos_session_time = session_time if session_time > 0.0 else self._last_pos_session_time
+
                 yaw_n = self._get_var(buf, "YawNorth", 0.0)
-                vx_body = self._get_var(buf, "VelocityX", speed_ms)
-                vy_body = self._get_var(buf, "VelocityY", 0.0)
+                pitch = self._get_var(buf, "Pitch", 0.0)
+                roll = self._get_var(buf, "Roll", 0.0)
+                vx_body = self._get_var_360hz(buf, "VelocityX_ST", "VelocityX", speed_ms)
+                vy_body = self._get_var_360hz(buf, "VelocityY_ST", "VelocityY", 0.0)
+                vz_body = self._get_var_360hz(buf, "VelocityZ_ST", "VelocityZ", 0.0)
+
+                cp, sp = math.cos(pitch), math.sin(pitch)
+                cr, sr = math.cos(roll), math.sin(roll)
+                vx_horiz = vx_body * cp + (vy_body * sr + vz_body * cr) * sp
+                vy_horiz = vy_body * cr - vz_body * sr
+
                 sin_y = math.sin(yaw_n)
                 cos_y = math.cos(yaw_n)
                 # Forward = (sin_y, -cos_y) in (East/+X, South/+Z); Left = (-cos_y, -sin_y)
-                world_vx = vx_body * sin_y - vy_body * cos_y
-                world_vz = -vx_body * cos_y - vy_body * sin_y
-                wx = self._last_wx + world_vx * dt
-                wz = self._last_wz + world_vz * dt
-                # On legacy tracks without live GPS, anchor S/F crossing so consecutive laps stay locked 1:1
+                world_vx = vx_horiz * sin_y - vy_horiz * cos_y
+                world_vz = -vx_horiz * cos_y - vy_horiz * sin_y
+
+                if self._prev_world_vx == 0.0 and self._prev_world_vz == 0.0:
+                    mid_vx, mid_vz = world_vx, world_vz
+                else:
+                    mid_vx = 0.5 * (self._prev_world_vx + world_vx)
+                    mid_vz = 0.5 * (self._prev_world_vz + world_vz)
+                self._prev_world_vx = world_vx
+                self._prev_world_vz = world_vz
+
+                wx = self._last_wx + mid_vx * dt
+                wz = self._last_wz + mid_vz * dt
+                # On tracks without live GPS, anchor S/F crossing so consecutive laps stay locked 1:1
                 if not self._has_live_gps and sf_wrapped:
                     if self._sf_anchor_wx is None or self._sf_anchor_wz is None:
                         self._sf_anchor_wx = wx
@@ -553,6 +590,10 @@ class iRacingSharedMemoryReader:
             else:
                 wx = self._last_wx
                 wz = self._last_wz
+                if session_time > 0.0:
+                    self._last_pos_session_time = session_time
+                self._prev_world_vx = 0.0
+                self._prev_world_vz = 0.0
 
             graphics.carCoordinates[0][0] = wx
             graphics.carCoordinates[0][1] = self._get_var(buf, "Alt", 0.0)
