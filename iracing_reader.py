@@ -506,6 +506,8 @@ class iRacingSharedMemoryReader:
             self._last_incidents = inc
             if surf == 0:
                 self._lap_invalidated = True
+            # Native per-frame off-track telemetry from iRacing PlayerTrackSurface (0=OffTrack, 3=OnTrack)
+            physics.numberOfTyresOut = 4 if surf == 0 else 0
             graphics.isValidLap = 0 if self._lap_invalidated else 1
             graphics.position = max(0, int(self._get_var(buf, "PlayerCarPosition", 0.0)))
 

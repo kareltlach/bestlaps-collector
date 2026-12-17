@@ -484,6 +484,9 @@ class LapRecorder:
             ers = getattr(p, "kersCharge", None)
             if ers is not None:
                 live_point["ers"] = round(float(ers) * 100.0, 1)
+            tyres_out_n = int(getattr(p, "numberOfTyresOut", 0) or 0)
+            if tyres_out_n > 0:
+                live_point["tyresOut"] = min(4, tyres_out_n)
         except Exception:
             pass
 
@@ -492,6 +495,11 @@ class LapRecorder:
 
         if status == 2 and not is_in_pit:
             self._poll_realtime_input_activity()
+            # Native per-sample off-track flag directly from simulator telemetry (zero geometric guessing)
+            _tyres_out = int(getattr(p, "numberOfTyresOut", 0) or 0)
+            _min_tyres_off = 3 if active_game == "AC" else 4
+            if _tyres_out >= _min_tyres_off and float(p.speedKmh) > 15.0:
+                live_point["offTrack"] = 1
             # Finalize pit stop timing if we just exited pit lane
             if self._pit_lane_enter_ts is not None:
                 now_ts = time.time()
@@ -543,6 +551,7 @@ class LapRecorder:
                         "x": round(coord_x, 3),
                         "z": round(coord_z, 3),
                     }
+                    live_point["offTrack"] = 1
                 self._lap_is_valid = False
 
             if self._lap_cross_cooldown > 0:

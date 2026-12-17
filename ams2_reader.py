@@ -222,7 +222,9 @@ class AMS2SharedMemoryReader:
             physics.roadTemp = float(mem.mTrackTemperature)
             physics.fuel = max(0.0, float(mem.mFuelLevel) * float(mem.mFuelCapacity))
 
-            # Tyres (FL, FR, RL, RR)
+            # Tyres (FL, FR, RL, RR) + native terrain off-track count
+            # pCARS2/AMS2 eTerrain: 0..7=road/tarmac/kerbs, >=8=grass/gravel/sand/mud/dirt/off-track
+            tyres_out = 0
             for i in range(4):
                 temp_c = float(mem.mTyreTemp[i])
                 if temp_c > 200.0:
@@ -230,6 +232,9 @@ class AMS2SharedMemoryReader:
                 physics.tyreCoreTemperature[i] = max(0.0, temp_c)
                 physics.tyreWear[i] = max(0.0, min(1.0, 1.0 - float(mem.mTyreWear[i])))
                 physics.wheelPressure[i] = 0.0  # AMS2 base struct does not expose hot PSI
+                if int(mem.mTerrain[i]) >= 8:
+                    tyres_out += 1
+            physics.numberOfTyresOut = tyres_out
 
             # Session / Lap / Coordinates
             idx = mem.mViewedParticipantIndex

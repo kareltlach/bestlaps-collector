@@ -166,6 +166,9 @@ class F1UDPReader:
             self._tyre_temp = [float(t_fl), float(t_fr), float(t_rl), float(t_rr)]
             p_rl, p_rr, p_fl, p_fr = struct.unpack_from("<ffff", data, off + 40)
             self._tyre_psi = [p_fl, p_fr, p_rl, p_rr]
+            # m_surfaceType[4] at offset +56 (0=Tarmac, 1=Rumble, 2=Concrete; 3..8=Rock/Gravel/Mud/Sand/Grass/Water)
+            s_rl, s_rr, s_fl, s_fr = struct.unpack_from("<BBBB", data, off + 56)
+            self._tyres_out = sum(1 for s in (s_fl, s_fr, s_rl, s_rr) if s in (3, 4, 5, 6, 7, 8))
 
         # Packet 7: Car Status (each CarStatusData = 55 bytes)
         elif pkt_id == 7 and len(data) >= 29 + (player_idx + 1) * 55:
@@ -207,6 +210,7 @@ class F1UDPReader:
         physics.fuel = self._fuel
         physics.airTemp = self._air_temp
         physics.roadTemp = self._road_temp
+        physics.numberOfTyresOut = int(getattr(self, "_tyres_out", 0))
         for i in range(4):
             physics.tyreCoreTemperature[i] = self._tyre_temp[i]
             physics.wheelPressure[i] = self._tyre_psi[i]
