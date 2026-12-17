@@ -12,13 +12,18 @@ from typing import Optional
 from ac_evo_reader import ACEVOSharedMemoryReader
 from acc_structs import SPageFileGraphic, SPageFilePhysics, SPageFileStatic
 from ams2_reader import AMS2SharedMemoryReader
+from beamng_reader import BeamNGUDPReader
 from dirt_rally_reader import DiRTRallyUDPReader
+from ea_wrc_reader import EAWRCUDPReader
 from f1_reader import F1UDPReader
 from forza_reader import ForzaUDPReader
 from gt7_reader import GT7UDPReader
 from iracing_reader import iRacingSharedMemoryReader
+from kartkraft_reader import KartKraftUDPReader
 from lmu_reader import LMUSharedMemoryReader
 from raceroom_reader import RaceRoomSharedMemoryReader
+from rbr_reader import RBRUDPReader
+from rfactor2_reader import RFactor2SharedMemoryReader
 
 FILE_MAP_READ = 0x0004
 
@@ -97,6 +102,7 @@ class ACCSharedMemoryReader:
         self._graphics = _Win32SharedMem(self.GRAPHICS_MAP, ctypes.sizeof(SPageFileGraphic))
         self._static = _Win32SharedMem(self.STATIC_MAP, ctypes.sizeof(SPageFileStatic))
         self._ac_evo = ACEVOSharedMemoryReader()
+        self._rf2 = RFactor2SharedMemoryReader()
         self._lmu = LMUSharedMemoryReader()
         self._iracing = iRacingSharedMemoryReader()
         self._ams2 = AMS2SharedMemoryReader()
@@ -105,6 +111,10 @@ class ACCSharedMemoryReader:
         self._forza = ForzaUDPReader()
         self._f1 = F1UDPReader()
         self._dirt = DiRTRallyUDPReader()
+        self._ea_wrc = EAWRCUDPReader()
+        self._beamng = BeamNGUDPReader()
+        self._kartkraft = KartKraftUDPReader()
+        self._rbr = RBRUDPReader()
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
@@ -199,7 +209,22 @@ class ACCSharedMemoryReader:
             f1_snap = self._f1.read()
             if f1_snap is not None:
                 return f1_snap
-            return self._dirt.read()
+            dirt_snap = self._dirt.read()
+            if dirt_snap is not None:
+                return dirt_snap
+            rf2_snap = self._rf2.read()
+            if rf2_snap is not None:
+                return rf2_snap
+            wrc_snap = self._ea_wrc.read()
+            if wrc_snap is not None:
+                return wrc_snap
+            beamng_snap = self._beamng.read()
+            if beamng_snap is not None:
+                return beamng_snap
+            kk_snap = self._kartkraft.read()
+            if kk_snap is not None:
+                return kk_snap
+            return self._rbr.read()
 
         try:
             physics = self._physics.read_struct(SPageFilePhysics)
@@ -214,7 +239,7 @@ class ACCSharedMemoryReader:
                 self._stale_ticks += 1
                 if self._stale_ticks > 60:
                     # Check if another simulator became active -> switch immediately!
-                    for alt in (self._ac_evo, self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt):
+                    for alt in (self._ac_evo, self._rf2, self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt, self._ea_wrc, self._beamng, self._kartkraft, self._rbr):
                         alt_snap = alt.read()
                         if alt_snap is not None:
                             self._stale_ticks = 0

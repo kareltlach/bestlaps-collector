@@ -327,6 +327,11 @@ SIM_POLL_HZ_PROFILES: dict[str, int] = {
     "AC EVO": 333,
     "AC Rally": 333,
     "iRacing": 180,   # 3x oversampling synced to SessionTick (60Hz native, zero missed ticks)
+    "EA SPORTS WRC": 120,
+    "BeamNG.drive": 120,
+    "rFactor 2": 180,
+    "KartKraft": 120,
+    "RBR": 120,
     "GT7": 240,       # Non-blocking UDP drain (60-120Hz native)
     "F1": 240,
     "F1 23": 240,
