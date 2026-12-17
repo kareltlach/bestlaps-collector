@@ -629,11 +629,13 @@ class LapRecorder:
                     and norm_pos < 0.20
                 )
                 cover_ratio = 1.0
+                started_near_sf = True
                 if active_game not in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") and self._points:
                     ds = [pt["dist"] for pt in self._points if 0.0 <= pt["dist"] <= track_length * 1.05]
                     cover_ratio = ((max(ds) - min(ds)) / max(1.0, track_length)) if ds else 0.0
+                    started_near_sf = bool(ds) and (min(ds) <= track_length * 0.08)
                 moving_samples = sum(1 for pt in self._points if float(pt.get("speed", 0.0)) > 1.0)
-                lap_ok = (covered_track or (cover_ratio >= 0.75)) and (
+                lap_ok = (covered_track or (cover_ratio >= 0.75 and started_near_sf)) and (
                     real_sf_transition or cover_ratio >= 0.75
                 )
                 # Ignore ghost increments where mLastLapTime <= 0 and real lap duration < 15s
@@ -970,6 +972,24 @@ class LapRecorder:
         track = _clean_str(s.track) or "unknown_track"
         car = _clean_str(s.carModel) or "unknown_car"
         track_length = float(s.trackSPlineLength) if s.trackSPlineLength > 10.0 else 5000.0
+        # Normalize any leading stale pre-reset timeMs (e.g. iRacing ~0.5s LapCurrentLapTime reset lag at S/F)
+        # so charts, delta, and S1/S2/S3 interpolation always see a clean monotonic 0 -> lap_time_ms timeline!
+        if len(self._points) >= 10:
+            reset_idx = -1
+            check_limit = min(len(self._points) - 1, 90)
+            for idx_t in range(1, check_limit):
+                prev_t = int(self._points[idx_t - 1].get("timeMs", 0) or 0)
+                cur_t = int(self._points[idx_t].get("timeMs", 0) or 0)
+                if prev_t > 5000 and cur_t < 2500 and (prev_t - cur_t) > 4000:
+                    reset_idx = idx_t
+                    break
+            if reset_idx > 0:
+                anchor_t = int(self._points[reset_idx].get("timeMs", 0) or 0)
+                anchor_d = max(1.0, float(self._points[reset_idx].get("dist", 1.0) or 1.0))
+                for idx_t in range(reset_idx):
+                    d_i = max(0.0, float(self._points[idx_t].get("dist", 0.0) or 0.0))
+                    self._points[idx_t]["timeMs"] = int(round(anchor_t * min(1.0, d_i / anchor_d)))
+
         last_pt_time = int(self._points[-1]["timeMs"]) if self._points else 0
         # Sub-millisecond Start/Finish crossing extrapolation when falling back to point timestamps
         extrapolated_last_ms = last_pt_time
@@ -986,11 +1006,18 @@ class LapRecorder:
         if force_time_ms and force_time_ms > 0:
             lap_time_ms = int(round(force_time_ms))
         else:
-            lap_time_ms = (
-                int(g.iLastTime)
-                if MIN_VALID_LAP_MS <= int(g.iLastTime) < 3_600_000
-                else extrapolated_last_ms
-            )
+            sim_last = int(g.iLastTime)
+            sim_last_valid = MIN_VALID_LAP_MS <= sim_last < 3_600_000
+            extrap_valid = MIN_VALID_LAP_MS <= extrapolated_last_ms < 3_600_000
+            # Guard against stale iLastTime from previous lap when iRacing's LapLastLapTime lags LapDistPct wrap
+            if (
+                sim_last_valid
+                and extrap_valid
+                and abs(sim_last - extrapolated_last_ms) > max(2000, int(extrapolated_last_ms * 0.15))
+            ):
+                lap_time_ms = extrapolated_last_ms
+            else:
+                lap_time_ms = sim_last if sim_last_valid else extrapolated_last_ms
 
         # Universal hard guard against ghost / micro-laps (< 15.0s or < 50 moving samples)
         moving_samples = sum(1 for pt in self._points if float(pt.get("speed", 0.0)) > 1.0)

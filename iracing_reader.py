@@ -59,12 +59,14 @@ class iRacingSharedMemoryReader:
         self._var_headers: Dict[str, Tuple[int, int, int]] = {}  # name -> (type, offset, count)
         self._var_header_sig: Tuple[int, int] = (-1, -1)
         self._track_name: str = "iRacing Track"
+        self._track_config: str = ""
         self._car_name: str = "iRacing Car"
         self._track_length: float = 5000.0
         self._max_rpm: int = 8500
         self._session_types: Dict[int, int] = {}  # SessionNum -> AC_SESSION_TYPE (0=Treino, 1=Classificação, 2=Corrida, 4=Time Attack)
         self._origin_lat: Optional[float] = None
         self._origin_lon: Optional[float] = None
+        self._has_live_gps: bool = False
         self._last_wx: float = 0.0
         self._last_wz: float = 0.0
         self._last_lat: float = 0.0
@@ -75,6 +77,13 @@ class iRacingSharedMemoryReader:
         self._lap_invalidated: bool = False
         self._last_incidents: int = -1
         self._last_track: str = ""
+        # Sub-millisecond SessionTime lap-clock tracking (immune to iRacing's ~0.5s LapCurrentLapTime reset lag!)
+        self._lap_start_session_time: Optional[float] = None
+        self._prev_lap_completed: int = -1
+        self._prev_lap_pct: float = -1.0
+        self._computed_last_lap_ms: int = 0
+        self._sf_anchor_wx: Optional[float] = None
+        self._sf_anchor_wz: Optional[float] = None
 
     def _open(self) -> bool:
         if self._view:
@@ -131,7 +140,14 @@ class iRacingSharedMemoryReader:
             track_base = m_track.group(1).strip().strip("'\"")
             m_cfg = re.search(r"TrackConfigName:[ \t]*([^\r\n]+)", yaml_str)
             cfg_name = m_cfg.group(1).strip().strip("'\"") if m_cfg else ""
-            if cfg_name and cfg_name.lower() not in track_base.lower() and cfg_name.lower() != "null":
+            if cfg_name.lower() in ("null", "none", "~"):
+                cfg_name = ""
+            self._track_config = cfg_name
+            if (
+                cfg_name
+                and cfg_name.lower() not in track_base.lower()
+                and len(f"{track_base} - {cfg_name}") <= 32
+            ):
                 self._track_name = f"{track_base} - {cfg_name}"
             else:
                 self._track_name = track_base
@@ -156,22 +172,31 @@ class iRacingSharedMemoryReader:
             except ValueError:
                 pass
 
-        # Find PlayerCarIdx and corresponding CarScreenName
+        # Find PlayerCarIdx and corresponding CarScreenName strictly inside DriverInfo -> Drivers:
+        # (Never match "- CarIdx: 0" inside SessionInfo -> ResultsPositions which has no CarScreenName!)
         player_idx = 0
         m_pidx = re.search(r"DriverCarIdx:\s*(\d+)", yaml_str)
         if m_pidx:
             player_idx = int(m_pidx.group(1))
 
-        # Match the block for CarIdx: <player_idx>
+        drivers_slice = yaml_str
+        m_drv_sec = re.search(r"\nDriverInfo:\s*\n(.*?)(?=\n[A-Za-z][A-Za-z0-9_]*:\s*\n|\Z)", yaml_str, re.DOTALL)
+        if m_drv_sec:
+            drivers_slice = m_drv_sec.group(1)
+
         driver_pattern = re.compile(
             rf"-\s*CarIdx:\s*{player_idx}\b(.*?)(?=\n\s*-\s*CarIdx:|\n[A-Z]|\Z)",
             re.DOTALL,
         )
-        m_drv = driver_pattern.search(yaml_str)
+        m_drv = driver_pattern.search(drivers_slice)
         if m_drv:
-            m_car = re.search(r"CarScreenName:\s*(.+)", m_drv.group(1))
+            m_car = re.search(r"CarScreenName:[ \t]*([^\r\n]+)", m_drv.group(1)) or re.search(
+                r"CarScreenNameShort:[ \t]*([^\r\n]+)", m_drv.group(1)
+            ) or re.search(r"CarPath:[ \t]*([^\r\n]+)", m_drv.group(1))
             if m_car:
-                self._car_name = m_car.group(1).strip().strip("'\"")
+                cleaned_car = m_car.group(1).strip().strip("'\"")
+                if cleaned_car and cleaned_car.lower() != "null":
+                    self._car_name = cleaned_car
 
         # Parse SessionInfo -> Sessions list (SessionNum -> SessionType)
         sess_map: Dict[int, int] = {}
@@ -213,9 +238,16 @@ class iRacingSharedMemoryReader:
             if not (m_tlat and m_tlon):
                 self._origin_lat = None
                 self._origin_lon = None
+            self._has_live_gps = False
             self._last_wx = 0.0
             self._last_wz = 0.0
             self._last_valid_pct = 0.0
+            self._lap_start_session_time = None
+            self._prev_lap_completed = -1
+            self._prev_lap_pct = -1.0
+            self._computed_last_lap_ms = 0
+            self._sf_anchor_wx = None
+            self._sf_anchor_wz = None
 
     def _get_var(self, buf: bytes, name: str, default: float = 0.0) -> float:
         info = self._var_headers.get(name)
@@ -309,40 +341,63 @@ class iRacingSharedMemoryReader:
             physics.gear = max(0, ir_gear + 1)
             physics.gas = max(0.0, min(1.0, self._get_var(buf, "Throttle", 0.0)))
             physics.brake = max(0.0, min(1.0, self._get_var(buf, "Brake", 0.0)))
-            # SteeringWheelAngle (360Hz _ST when available) in radians -> normalized -1..1
+            # SteeringWheelAngle (360Hz _ST when available) in radians -> normalized -1..1 using exact car lock
             steer_rad = self._get_var_360hz(buf, "SteeringWheelAngle_ST", "SteeringWheelAngle", 0.0)
-            physics.steerAngle = max(-1.0, min(1.0, -steer_rad / 2.5))
+            steer_max_rad = self._get_var(buf, "SteeringWheelAngleMax", 0.0)
+            half_lock_rad = (steer_max_rad * 0.5) if steer_max_rad > 0.5 else (270.0 * math.pi / 180.0)
+            physics.steerAngle = max(-1.0, min(1.0, -steer_rad / max(0.5, half_lock_rad)))
             physics.abs = 1.0 if self._get_var(buf, "BrakeABSactive", 0.0) > 0.5 else 0.0
             physics.tc = 0.0
+            # Clutch in iRacing is 1.0 when released, 0.0 when fully pressed (invert to 0..1 pressed)
+            raw_clutch = self._get_var(buf, "Clutch", 1.0)
+            physics.clutch = max(0.0, min(1.0, 1.0 - raw_clutch))
+            # Brake bias, WaterTemp, Pit Limiter & DRS
+            bb = self._get_var(buf, "dcBrakeBias", 0.0)
+            if bb > 0.0:
+                physics.brakeBias = bb / 100.0 if bb > 1.0 else bb
+            wt = self._get_var(buf, "WaterTemp", 0.0)
+            if wt > 0.0:
+                physics.waterTemp = wt
+            eng_warn = int(self._get_var(buf, "EngineWarnings", 0.0))
+            physics.pitLimiterOn = 1 if (eng_warn & 0x10) else 0
+            drs_st = int(self._get_var(buf, "DRS_Status", 0.0))
+            physics.drs = 1.0 if drs_st >= 3 else 0.0
 
             # G-forces (360Hz _ST when available, m/s^2 -> G)
             lat_g = self._get_var_360hz(buf, "LatAccel_ST", "LatAccel", 0.0) / 9.80665
+            vert_g = self._get_var_360hz(buf, "VertAccel_ST", "VertAccel", 0.0) / 9.80665
             long_g = self._get_var_360hz(buf, "LongAccel_ST", "LongAccel", 0.0) / 9.80665
             physics.accG[0] = lat_g
-            physics.accG[1] = 0.0
+            physics.accG[1] = vert_g
             physics.accG[2] = long_g
 
             # Temperatures & Fuel (exact values from iRacing only)
             physics.airTemp = self._get_var(buf, "AirTemp", 0.0)
-            physics.roadTemp = self._get_var(buf, "TrackTempCrew", 0.0)
+            road_t = self._get_var(buf, "TrackTempCrew", 0.0)
+            if road_t <= 0.1:
+                road_t = self._get_var(buf, "TrackTemp", 0.0)
+            physics.roadTemp = road_t
             physics.fuel = self._get_var(buf, "FuelLevel", 0.0)
 
-            # Tyres (kPa -> PSI, Celsius, wear 0..1 - exact values from iRacing only)
+            # Tyres (kPa -> PSI, Celsius I/M/O, wear 0..1 - exact values from iRacing only)
             kpa_to_psi = 0.1450377
-            physics.wheelPressure[0] = self._get_var(buf, "LFcoldPressure", 0.0) * kpa_to_psi
-            physics.wheelPressure[1] = self._get_var(buf, "RFcoldPressure", 0.0) * kpa_to_psi
-            physics.wheelPressure[2] = self._get_var(buf, "LRcoldPressure", 0.0) * kpa_to_psi
-            physics.wheelPressure[3] = self._get_var(buf, "RRcoldPressure", 0.0) * kpa_to_psi
+            for idx_w, pref in enumerate(("LF", "RF", "LR", "RR")):
+                p_kpa = self._get_var(buf, f"{pref}pressure", 0.0)
+                if p_kpa <= 0.1:
+                    p_kpa = self._get_var(buf, f"{pref}coldPressure", 0.0)
+                physics.wheelPressure[idx_w] = p_kpa * kpa_to_psi
 
-            physics.tyreCoreTemperature[0] = self._get_var(buf, "LFtempCM", 0.0)
-            physics.tyreCoreTemperature[1] = self._get_var(buf, "RFtempCM", 0.0)
-            physics.tyreCoreTemperature[2] = self._get_var(buf, "LRtempCM", 0.0)
-            physics.tyreCoreTemperature[3] = self._get_var(buf, "RRtempCM", 0.0)
+                t_l = self._get_var(buf, f"{pref}tempCL", 0.0)
+                t_m = self._get_var(buf, f"{pref}tempCM", 0.0)
+                t_r = self._get_var(buf, f"{pref}tempCR", 0.0)
+                # Inner/Outer depends on left vs right side of car (LF/LR: R=inner, L=outer; RF/RR: L=inner, R=outer)
+                is_left = idx_w in (0, 2)
+                physics.tyreTempI[idx_w] = t_r if is_left else t_l
+                physics.tyreTempM[idx_w] = t_m
+                physics.tyreTempO[idx_w] = t_l if is_left else t_r
+                physics.tyreCoreTemperature[idx_w] = t_m
 
-            physics.tyreWear[0] = self._get_var(buf, "LFwearM", 1.0)
-            physics.tyreWear[1] = self._get_var(buf, "RFwearM", 1.0)
-            physics.tyreWear[2] = self._get_var(buf, "LRwearM", 1.0)
-            physics.tyreWear[3] = self._get_var(buf, "RRwearM", 1.0)
+                physics.tyreWear[idx_w] = self._get_var(buf, f"{pref}wearM", 1.0)
 
             # MoTeC HD Engineering channels (iRacing Shared Memory)
             physics.suspensionTravel[0] = self._get_var(buf, "LFshockDefl", 0.0)
@@ -361,16 +416,74 @@ class iRacingSharedMemoryReader:
             graphics.session = self._session_types.get(sess_num, 0)
             graphics.status = 2 if on_track else 0
             graphics.isInPit = 1 if in_pit else 0
-            graphics.completedLaps = max(0, int(self._get_var(buf, "LapCompleted", 0.0)))
-            graphics.iCurrentTime = max(0, int(self._get_var(buf, "LapCurrentLapTime", 0.0) * 1000.0))
-            last_lap_s = self._get_var(buf, "LapLastLapTime", 0.0)
-            graphics.iLastTime = int(last_lap_s * 1000.0) if last_lap_s > 0 else 0
+            completed_laps = max(0, int(self._get_var(buf, "LapCompleted", 0.0)))
+            graphics.completedLaps = completed_laps
+
             raw_pct = self._get_var(buf, "LapDistPct", -1.0)
             if 0.0 <= raw_pct <= 1.0:
                 self._last_valid_pct = raw_pct
             graphics.normalizedCarPosition = self._last_valid_pct
             lap_dist = self._get_var(buf, "LapDist", 0.0)
             graphics.distanceTraveled = lap_dist
+
+            # Sub-millisecond SessionTime lap clock: eliminates iRacing's 0.5-0.8s LapCurrentLapTime /
+            # LapLastLapTime reset lag after crossing the Start/Finish line!
+            session_time = self._get_var(buf, "SessionTime", 0.0)
+            raw_cur_lap_s = self._get_var(buf, "LapCurrentLapTime", 0.0)
+            last_lap_s = self._get_var(buf, "LapLastLapTime", 0.0)
+            sf_wrapped = (
+                on_track
+                and not in_pit
+                and (
+                    (self._prev_lap_pct > 0.85 and self._last_valid_pct < 0.15)
+                    or (self._prev_lap_completed >= 0 and completed_laps > self._prev_lap_completed and self._last_valid_pct < 0.25)
+                )
+            )
+            if not on_track or in_pit:
+                self._lap_start_session_time = None
+            elif sf_wrapped and session_time > 0.0:
+                if self._lap_start_session_time is not None:
+                    elapsed_s = session_time - self._lap_start_session_time
+                    if 5.0 <= elapsed_s < 3600.0:
+                        self._computed_last_lap_ms = int(round(elapsed_s * 1000.0))
+                self._lap_start_session_time = session_time
+            elif self._lap_start_session_time is None and on_track and not in_pit and session_time > 0.0:
+                if raw_cur_lap_s > 0.0:
+                    self._lap_start_session_time = max(0.0, session_time - raw_cur_lap_s)
+                else:
+                    self._lap_start_session_time = session_time
+
+            if self._lap_start_session_time is not None and session_time >= self._lap_start_session_time:
+                computed_cur_ms = int(round((session_time - self._lap_start_session_time) * 1000.0))
+                # If iRacing's LapCurrentLapTime is still showing the previous lap (>5s while just past S/F),
+                # use our exact SessionTime-derived monotonic clock!
+                if raw_cur_lap_s > 5.0 and computed_cur_ms < 4000 and self._last_valid_pct < 0.15:
+                    graphics.iCurrentTime = computed_cur_ms
+                elif raw_cur_lap_s > 0.0:
+                    # Sync start anchor smoothly once iRacing's own clock has cleanly reset
+                    if abs(raw_cur_lap_s * 1000.0 - computed_cur_ms) < 600.0:
+                        graphics.iCurrentTime = int(round(raw_cur_lap_s * 1000.0))
+                    else:
+                        graphics.iCurrentTime = computed_cur_ms
+                else:
+                    graphics.iCurrentTime = computed_cur_ms
+            else:
+                graphics.iCurrentTime = max(0, int(raw_cur_lap_s * 1000.0))
+
+            # Prefer official LapLastLapTime when freshly consistent with our SessionTime measurement;
+            # otherwise fall back to _computed_last_lap_ms so a stale previous lap time is NEVER recorded!
+            official_last_ms = int(round(last_lap_s * 1000.0)) if last_lap_s > 0 else 0
+            if (
+                self._computed_last_lap_ms > 5000
+                and (official_last_ms <= 0 or abs(official_last_ms - self._computed_last_lap_ms) > 1500)
+            ):
+                graphics.iLastTime = self._computed_last_lap_ms
+            else:
+                graphics.iLastTime = official_last_ms
+
+            self._prev_lap_completed = completed_laps
+            self._prev_lap_pct = self._last_valid_pct
+
             # Fallback track length estimation if YAML didn't provide it yet
             if self._track_length <= 10.0 and raw_pct > 0.1 and lap_dist > 50.0:
                 self._track_length = lap_dist / raw_pct
@@ -390,7 +503,7 @@ class iRacingSharedMemoryReader:
             graphics.position = max(0, int(self._get_var(buf, "PlayerCarPosition", 0.0)))
 
             # World X/Z coordinates from iRacing GPS Lat/Lon projected to local meters,
-            # with 60Hz dead-reckoning fallback (Speed + YawNorth) if Lat/Lon ever stalls while moving!
+            # with 60Hz dead-reckoning fallback (VelocityX/Y + YawNorth) on legacy tracks where Lat/Lon == 0!
             lat = self._get_var(buf, "Lat", 0.0)
             lon = self._get_var(buf, "Lon", 0.0)
             if not on_track:
@@ -398,8 +511,10 @@ class iRacingSharedMemoryReader:
                 self._last_tick = -1
             tick_delta = max(0, best_tick - self._last_tick) if self._last_tick >= 0 else 0
             self._last_tick = best_tick
+            tick_rate = float(_tick_rate) if _tick_rate >= 10 else 60.0
             gps_changed = (abs(lat - self._last_lat) > 1e-11) or (abs(lon - self._last_lon) > 1e-11)
             if (abs(lat) > 1e-6 or abs(lon) > 1e-6) and (gps_changed or speed_ms < 2.0 or self._origin_lat is None):
+                self._has_live_gps = True
                 if self._origin_lat is None or self._origin_lon is None:
                     self._origin_lat = lat
                     self._origin_lon = lon
@@ -413,8 +528,8 @@ class iRacingSharedMemoryReader:
                 self._last_lon = lon
             elif speed_ms >= 2.0 and tick_delta > 0:
                 # High-precision 2D velocity-vector dead-reckoning (VelocityX forward + VelocityY lateral
-                # rotated by YawNorth) so slip angle / drifting never introduces heading error!
-                dt = min(0.1, tick_delta / 60.0)
+                # rotated by YawNorth) with generous dt cap (1.0s) so lap-save I/O pauses NEVER lose distance!
+                dt = min(1.0, tick_delta / tick_rate)
                 yaw_n = self._get_var(buf, "YawNorth", 0.0)
                 vx_body = self._get_var(buf, "VelocityX", speed_ms)
                 vy_body = self._get_var(buf, "VelocityY", 0.0)
@@ -425,6 +540,14 @@ class iRacingSharedMemoryReader:
                 world_vz = -vx_body * cos_y - vy_body * sin_y
                 wx = self._last_wx + world_vx * dt
                 wz = self._last_wz + world_vz * dt
+                # On legacy tracks without live GPS, anchor S/F crossing so consecutive laps stay locked 1:1
+                if not self._has_live_gps and sf_wrapped:
+                    if self._sf_anchor_wx is None or self._sf_anchor_wz is None:
+                        self._sf_anchor_wx = wx
+                        self._sf_anchor_wz = wz
+                    elif math.hypot(wx - self._sf_anchor_wx, wz - self._sf_anchor_wz) < 60.0:
+                        wx = self._sf_anchor_wx
+                        wz = self._sf_anchor_wz
                 self._last_wx = wx
                 self._last_wz = wz
             else:
@@ -455,6 +578,7 @@ class iRacingSharedMemoryReader:
             # Static track & car info (supports ALL iRacing tracks and cars dynamically)
             static.smVersion = "iRacing"
             static.track = self._track_name[:32]
+            static.trackConfiguration = self._track_config[:32]
             static.carModel = self._car_name[:32]
             static.trackSPlineLength = self._track_length
             static.maxRpm = self._max_rpm
