@@ -431,6 +431,16 @@ async def telemetry_loop() -> None:
         ACC_IN_TRACK = live["status"] == 2 and not live["isInPit"]
         ACTIVE_GAME = str(live.get("game") or "")
 
+        # Auto-link iRacing SDK driver identity (Garage 61-style: no OAuth required)
+        _ir_prof = None
+        for _cand in (reader, getattr(reader, "iracing", None), getattr(reader, "_iracing", None)):
+            if _cand is not None and getattr(_cand, "iracing_profile", None):
+                _ir_prof = getattr(_cand, "iracing_profile")
+                break
+        if _ir_prof and _ir_prof != getattr(reader, "_last_broadcast_ir_prof", None):
+            setattr(reader, "_last_broadcast_ir_prof", dict(_ir_prof))
+            await broadcast({"type": "iracing_profile", "profile": _ir_prof})
+
         # Dynamic per-simulator maximum polling rate (auto-detect)
         target_hz = SIM_POLL_HZ_PROFILES.get(ACTIVE_GAME, 200)
         if target_hz != current_poll_hz:

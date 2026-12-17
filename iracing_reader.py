@@ -88,6 +88,12 @@ class iRacingSharedMemoryReader:
         self._last_pos_session_time: Optional[float] = None
         self._prev_world_vx: float = 0.0
         self._prev_world_vz: float = 0.0
+        # Linked iRacing SDK driver identity (Garage 61-style auto-link without OAuth)
+        self._iracing_profile: Optional[Dict[str, Any]] = None
+
+    @property
+    def iracing_profile(self) -> Optional[Dict[str, Any]]:
+        return self._iracing_profile
 
     def _open(self) -> bool:
         if self._view:
@@ -201,6 +207,27 @@ class iRacingSharedMemoryReader:
                 cleaned_car = m_car.group(1).strip().strip("'\"")
                 if cleaned_car and cleaned_car.lower() != "null":
                     self._car_name = cleaned_car
+
+            # Extract iRacing SDK driver identity (UserID, UserName, IRating, LicString)
+            drv_block = m_drv.group(1)
+            m_uid = re.search(r"UserID:[ \t]*(\d+)", drv_block)
+            m_uname = re.search(r"UserName:[ \t]*([^\r\n]+)", drv_block)
+            m_ir = re.search(r"IRating:[ \t]*(-?\d+)", drv_block)
+            m_lic = re.search(r"LicString:[ \t]*([^\r\n]+)", drv_block)
+            if m_uid:
+                uid_str = m_uid.group(1).strip()
+                if uid_str and uid_str != "0":
+                    uname = m_uname.group(1).strip().strip("'\"") if m_uname else ""
+                    ir_val = int(m_ir.group(1)) if m_ir else None
+                    if ir_val is not None and ir_val < 0:
+                        ir_val = None
+                    lic_str = m_lic.group(1).strip().strip("'\"") if m_lic else None
+                    self._iracing_profile = {
+                        "cust_id": uid_str,
+                        "name": uname or f"Piloto iRacing #{uid_str}",
+                        "irating": ir_val,
+                        "license": lic_str if lic_str and lic_str.lower() != "null" else None,
+                    }
 
         # Parse SessionInfo -> Sessions list (SessionNum -> SessionType)
         sess_map: Dict[int, int] = {}
