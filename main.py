@@ -636,8 +636,8 @@ def run_gui() -> None:
     except Exception:
         pass
     dpi_scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
-    win_w = int(round(920 * dpi_scale))
-    win_h = int(round(680 * dpi_scale))
+    win_w = int(round(1220 * dpi_scale))
+    win_h = int(round(620 * dpi_scale))
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
     win_w = min(win_w, screen_w - 40)
@@ -2057,13 +2057,19 @@ def run_gui() -> None:
         ("DiRT Rally 2.0", "BETA", AMBER, "#2A2112", "PC", "assets/dirt_rally_2.jpg"),
         ("AC EVO", "BETA", AMBER, "#2A2112", "PC · 333Hz", "assets/ac_evo.jpg"),
         ("AC Rally", "BETA", AMBER, "#2A2112", "PC · 333Hz", "assets/ac_rally.jpg"),
+        ("EA SPORTS WRC", "BETA", AMBER, "#2A2112", "PC · UDP 20779", "assets/ea_wrc.jpg"),
+        ("BeamNG.drive", "BETA", AMBER, "#2A2112", "PC · OutGauge/Sim", "assets/beamng.jpg"),
+        ("rFactor 2", "BETA", AMBER, "#2A2112", "PC · 180Hz", "assets/rfactor2.jpg"),
+        ("KartKraft", "BETA", AMBER, "#2A2112", "PC · UDP 5000", "assets/kartkraft.jpg"),
+        ("RBR", "BETA", AMBER, "#2A2112", "PC · NGP 6776", "assets/rbr.jpg"),
     ]
     cover_refs: list[ImageTk.PhotoImage] = []
     sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
 
+    GRID_COLS = 7
     for idx_s, (sim_name, badge, badge_fg, badge_bg, platforms, img_rel) in enumerate(sim_specs):
-        r = idx_s // 4
-        c = idx_s % 4
+        r = idx_s // GRID_COLS
+        c = idx_s % GRID_COLS
         card = tk.Frame(sims_frame, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         card.grid(row=r, column=c, sticky="nsew", padx=3, pady=3)
         sims_frame.grid_columnconfigure(c, weight=1)
@@ -2071,7 +2077,7 @@ def run_gui() -> None:
         img_path = resource_path(img_rel)
         if os.path.exists(img_path):
             try:
-                pil_img = Image.open(img_path).convert("RGB").resize((152, 54), Image.Resampling.LANCZOS)
+                pil_img = Image.open(img_path).convert("RGB").resize((152, 52), Image.Resampling.LANCZOS)
                 tk_img = ImageTk.PhotoImage(pil_img)
                 cover_refs.append(tk_img)
                 tk.Label(card, image=tk_img, bg=CARD, bd=0).pack(fill="x")
@@ -2234,7 +2240,12 @@ def run_gui() -> None:
                 "• RaceRoom Racing Experience (R3E) - PC · Shared Memory (200 Hz)\n"
                 "• Gran Turismo 7 (GT7) - PS5 / PS4 · UDP non-blocking (60 Hz)\n"
                 "• F1 24 e F1 25 (EA/Codemasters) - PC / PS5 / Xbox · UDP non-blocking (60–120 Hz)\n"
-                "• Forza Motorsport e Forza Horizon 5 / 6 - PC / Xbox · UDP non-blocking (60 Hz)\n\n"
+                "• Forza Motorsport e Forza Horizon 5 / 6 - PC / Xbox · UDP non-blocking (60 Hz)\n"
+                "• Assetto Corsa EVO & AC Rally - PC · Shared Memory (333 Hz)\n"
+                "• DiRT Rally 1 / 2.0 & EA SPORTS WRC - PC · UDP (60–120 Hz)\n"
+                "• BeamNG.drive - PC · OutGauge (4444) + OutSim (4445)\n"
+                "• rFactor 2 - PC · Shared Memory (180 Hz)\n"
+                "• KartKraft (UDP 5000) & Richard Burns Rally RSF/NGP (UDP 6776)\n\n"
                 "3. DADOS DE TELEMETRIA COLETADOS (ATÉ 138 CANAIS)\n"
                 "• Pilotagem & Controles: velocidade, acelerador, freio, embreagem, ângulo do volante, marcha, "
                 "distância, tempos de volta/setores, coordenadas 3D (X/Z) e status de volta válida/off-track.\n"
@@ -2367,6 +2378,18 @@ def run_gui() -> None:
         "acrally.exe": "AC Rally",
         "acr-win64-shipping.exe": "AC Rally",
         "assettocorsarally-win64-shipping.exe": "AC Rally",
+        "wrc.exe": "EA SPORTS WRC",
+        "easportswrc.exe": "EA SPORTS WRC",
+        "beamng.drive.exe": "BeamNG.drive",
+        "beamng.drive.x64.exe": "BeamNG.drive",
+        "beamng.drive.x64.ui.exe": "BeamNG.drive",
+        "rfactor2.exe": "rFactor 2",
+        "rfactor2 dedicated.exe": "rFactor 2",
+        "kartkraft.exe": "KartKraft",
+        "kartkraft-win64-shipping.exe": "KartKraft",
+        "richardburnsrally_sse.exe": "RBR",
+        "richardburnsrally.exe": "RBR",
+        "rbr_sse.exe": "RBR",
     }
 
     def _detect_running_sim_process() -> str:
