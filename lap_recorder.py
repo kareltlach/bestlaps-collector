@@ -143,6 +143,7 @@ class LapRecorder:
             "RaceRoom", "iRacing", "LMU", "AMS2",
             "DiRT Rally", "DiRT Rally 2.0",
             "AC EVO", "AC Rally",
+            "EA SPORTS WRC", "BeamNG.drive", "rFactor 2", "KartKraft", "RBR",
         ):
             return clean_ver
 
@@ -1183,7 +1184,7 @@ class LapRecorder:
                         pt["lat"] = round(float(pt["lat"]) + d_lat, 7)
                         pt["lon"] = round(float(pt["lon"]) + d_lon, 7)
 
-        if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6") or abs(track_length - 5000.0) < 0.01:
+        if game_name in ("GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6", "BeamNG.drive", "KartKraft", "EA SPORTS WRC", "RBR") or abs(track_length - 5000.0) < 0.01:
             path_len = 0.0
             for idx_p in range(1, len(sorted_points)):
                 dx = sorted_points[idx_p]["x"] - sorted_points[idx_p - 1]["x"]
