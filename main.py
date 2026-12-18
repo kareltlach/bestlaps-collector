@@ -61,8 +61,12 @@ def _get_process_ram_mb() -> float:
 
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(_PMC)
-        hproc = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
             return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
     except Exception:
         pass
@@ -74,6 +78,7 @@ _init_collector_logfile()
 if sys.platform == "win32":
     try:
         import ctypes
+        from ctypes import wintypes
         # Overlay WebView2 subprocess uses Per-Monitor DPI Aware (2);
         # Tkinter Collector GUI uses System DPI Aware (1) so Windows scales it cleanly across monitors without clipping!
         dpi_mode = 2 if "--overlay" in sys.argv else 1
@@ -81,8 +86,11 @@ if sys.platform == "win32":
         # Set BELOW_NORMAL_PRIORITY_CLASS so the racing simulator ALWAYS has CPU priority over the collector (0% FPS loss!)
         if "--overlay" not in sys.argv:
             BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-            _hproc = ctypes.windll.kernel32.GetCurrentProcess()
-            ctypes.windll.kernel32.SetPriorityClass(_hproc, BELOW_NORMAL_PRIORITY_CLASS)
+            _k32_prio = ctypes.WinDLL("kernel32", use_last_error=True)
+            _k32_prio.GetCurrentProcess.restype = wintypes.HANDLE
+            _k32_prio.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            _k32_prio.SetPriorityClass.restype = wintypes.BOOL
+            _k32_prio.SetPriorityClass(_k32_prio.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
     except Exception:
         pass
 

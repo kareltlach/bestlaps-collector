@@ -225,6 +225,13 @@ class DirectCloudSync:
             except Exception:
                 pass
 
+        raw_pts = lap_data.get("points") or []
+        if isinstance(raw_pts, list) and len(raw_pts) > 1200:
+            step = (len(raw_pts) - 1) / 1199.0
+            compact_pts = [raw_pts[int(round(i * step))] for i in range(1200)]
+        else:
+            compact_pts = raw_pts if isinstance(raw_pts, list) else []
+
         # 2. Insert row into public.laps (idempotent via Prefer: resolution=merge-duplicates)
         row = {
             "id": lap_id,
@@ -245,7 +252,7 @@ class DirectCloudSync:
             "tyre_wear": lap_data.get("tyreWear"),
             "track_length": lap_data.get("trackLength"),
             "invalid_point": lap_data.get("invalidPoint"),
-            "points": lap_data.get("points") or [],
+            "points": compact_pts,
             "recorded_at": lap_data.get("recordedAt") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "session_type": lap_data.get("sessionType"),
             "hd_telemetry_url": hd_url,
