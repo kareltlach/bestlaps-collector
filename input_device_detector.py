@@ -355,6 +355,11 @@ class LapInputDeviceTracker:
     def __init__(self) -> None:
         self.reset_lap()
         self._last_axes: Dict[int, Tuple[int, int, int, int]] = {}
+        self._cached_devices: List[Tuple[int, DetectedInputDevice]] = []
+        self._last_enum_ts: float = 0.0
+        self._xinput_dll: Any = None
+        self._xinput_checked: bool = False
+        self._xinput_buf: Any = None
 
     def reset_lap(self) -> None:
         self._wheel_hits: int = 0
@@ -405,7 +410,13 @@ class LapInputDeviceTracker:
             info.dwSize = ctypes.sizeof(_JOYINFOEX)
             info.dwFlags = 0x00FF  # JOY_RETURNALL
 
-            for j_id, dev in enumerate_windows_devices():
+            import time as _t
+            now_m = _t.monotonic()
+            if not self._cached_devices or (now_m - self._last_enum_ts) > 30.0:
+                self._cached_devices = enumerate_windows_devices()
+                self._last_enum_ts = now_m
+
+            for j_id, dev in self._cached_devices:
                 if winmm.joyGetPosEx(j_id, ctypes.byref(info)) == 0:
                     curr = (int(info.dwXpos), int(info.dwYpos), int(info.dwZpos), int(info.dwButtons))
                     prev = self._last_axes.get(j_id)
@@ -415,14 +426,21 @@ class LapInputDeviceTracker:
                         if axis_delta > 600 or curr[3] != 0:
                             self.record_activity(dev)
 
-            # 2. Poll XInput gamepads
-            for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+            # 2. Poll XInput gamepads (cached DLL handle — zero LoadLibrary overhead during racing!)
+            if not self._xinput_checked:
+                self._xinput_checked = True
+                for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                    try:
+                        self._xinput_dll = ctypes.windll.LoadLibrary(dll_name)
+                        self._xinput_buf = ctypes.create_string_buffer(16)
+                        break
+                    except Exception:
+                        continue
+            if self._xinput_dll is not None and self._xinput_buf is not None:
                 try:
-                    xinput = ctypes.windll.LoadLibrary(dll_name)
-                    buf = ctypes.create_string_buffer(16)
                     for idx in range(4):
-                        if xinput.XInputGetState(idx, buf) == 0:
-                            _pkt, buttons, lt, rt, lx, ly, rx, ry = struct.unpack("<IHBBhhhh", buf.raw[:16])
+                        if self._xinput_dll.XInputGetState(idx, self._xinput_buf) == 0:
+                            _pkt, buttons, lt, rt, lx, ly, rx, ry = struct.unpack("<IHBBhhhh", self._xinput_buf.raw[:16])
                             if (
                                 buttons != 0
                                 or lt > 25
@@ -436,9 +454,8 @@ class LapInputDeviceTracker:
                                     classify_hid_device(raw_name="Xbox Controller", vid=0x045E, pid=0x0B12)
                                 )
                                 break
-                    break
                 except Exception:
-                    continue
+                    pass
 
             # 3. Poll driving keyboard keys (W/A/S/D + Arrows)
             user32 = ctypes.windll.user32

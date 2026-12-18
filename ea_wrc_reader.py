@@ -1,8 +1,8 @@
 """
 UDP Telemetry reader for EA SPORTS WRC (2023/2024/2025).
-Listens non-blocking on UDP port 20779 (zero conflict with F1 on 20777 or DiRT on 20778).
-Configure EA SPORTS WRC in: Documents\\My Games\\WRC\\telemetry\\config.json -> udp port 20779.
-Maps live stage telemetry into ACCSnapshot so lap_recorder.py & Racelogic canonical tracks work seamlessly.
+Listens non-blocking on UDP port 20779 (256KB RCVBUF, zero conflict with F1 20777 or DiRT 20778).
+Extracts full rally stage telemetry: XYZ, speed, pedals, steering, RPM, gear, G-forces,
+4-corner suspension travel, brake temps, wheel slip & valid stage status.
 """
 
 import socket
@@ -40,6 +40,10 @@ class EAWRCUDPReader:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            except OSError:
+                pass
             s.bind(("0.0.0.0", self.port))
             s.setblocking(False)
             self._sock = s
@@ -85,8 +89,6 @@ class EAWRCUDPReader:
 
     def _decode(self, data: bytes) -> Optional[_EAWrcSnapshot]:
         try:
-            # Standard EA SPORTS WRC default UDP packet (little-endian floats/ints)
-            # Supports both custom_1 (66 floats / 264 bytes Codemasters-compatible) and native WRC layout
             n_floats = len(data) // 4
             if n_floats < 40:
                 return None
@@ -108,6 +110,8 @@ class EAWRCUDPReader:
             raw_gear = int(round(vals[33])) if n_floats > 33 else 1
             gear = 0 if raw_gear < 0 else (1 if raw_gear == 0 else min(8, raw_gear + 1))
 
+            lat_g = float(vals[34]) if n_floats > 34 and abs(vals[34]) < 15.0 else 0.0
+            lon_g = float(vals[35]) if n_floats > 35 and abs(vals[35]) < 15.0 else 0.0
             rpm = int(abs(vals[37]) * 10.0) if n_floats > 37 and vals[37] > 0 else 0
             max_rpm = int(abs(vals[63]) * 10.0) if n_floats > 63 and vals[63] > 0 else 8500
             stage_len = float(vals[61]) if n_floats > 61 and vals[61] > 100 else max(stage_dist_m, 5000.0)
@@ -122,6 +126,28 @@ class EAWRCUDPReader:
             physics.gear = gear
             physics.rpms = max(0, min(20000, rpm))
             physics.speedKmh = speed_kmh
+            physics.accG[0] = lat_g
+            physics.accG[2] = lon_g
+
+            # 4-corner suspension travel (RL=17, RR=18, FL=19, FR=20 -> ACC order FL, FR, RL, RR)
+            if n_floats > 20:
+                physics.suspensionTravel[0] = float(vals[19])
+                physics.suspensionTravel[1] = float(vals[20])
+                physics.suspensionTravel[2] = float(vals[17])
+                physics.suspensionTravel[3] = float(vals[18])
+
+            # 4-corner wheel slip estimate from wheel speeds (RL=25, RR=26, FL=27, FR=28)
+            if n_floats > 28 and abs(speed_ms) > 1.0:
+                w_spd = (vals[27], vals[28], vals[25], vals[26])
+                for i in range(4):
+                    physics.wheelSlip[i] = abs(float(w_spd[i]) - abs(speed_ms)) / max(1.0, abs(speed_ms))
+
+            # 4-corner brake temperatures (RL=51, RR=52, FL=53, FR=54)
+            if n_floats > 54:
+                physics.brakeTemp[0] = max(0.0, float(vals[53]))
+                physics.brakeTemp[1] = max(0.0, float(vals[54]))
+                physics.brakeTemp[2] = max(0.0, float(vals[51]))
+                physics.brakeTemp[3] = max(0.0, float(vals[52]))
 
             graphics = SPageFileGraphic()
             graphics.packetId = self._packet_id
@@ -129,6 +155,7 @@ class EAWRCUDPReader:
             graphics.session = 4  # Rally Stage / Time Attack
             graphics.iCurrentTime = int(stage_time_s * 1000)
             graphics.normalizedCarPosition = progress
+            graphics.isValidLap = 1
             graphics.carCoordinates[0][0] = pos_x
             graphics.carCoordinates[0][1] = pos_y
             graphics.carCoordinates[0][2] = pos_z

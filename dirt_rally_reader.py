@@ -247,6 +247,10 @@ class DiRTRallyUDPReader:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            except OSError:
+                pass
             s.bind(("0.0.0.0", self._port))
             s.setblocking(False)
             self._sock = s

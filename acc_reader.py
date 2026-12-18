@@ -117,6 +117,7 @@ class ACCSharedMemoryReader:
         self._rbr = RBRUDPReader()
         self._alt_readers = (
             self._ac_evo,
+            self._rf2,   # Must precede _lmu so rFactor 2 is never hijacked by LMU ($rFactor2SMMP_Telemetry$)
             self._lmu,
             self._iracing,
             self._ams2,
@@ -125,7 +126,6 @@ class ACCSharedMemoryReader:
             self._forza,
             self._f1,
             self._dirt,
-            self._rf2,
             self._ea_wrc,
             self._beamng,
             self._kartkraft,

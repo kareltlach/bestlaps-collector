@@ -15,7 +15,61 @@ from typing import Any, Set
 import websockets
 
 from acc_reader import ACCSharedMemoryReader
+from cloud_sync import DirectCloudSync
 from lap_recorder import LapRecorder
+from sim_autoconfig import ALL_COLLECTOR_UDP_PORTS, run_all_sim_autoconfig
+
+# Rotating file diagnostic log (%LOCALAPPDATA%\BESTLAPS\logs\collector.log, max 2 MB)
+def _init_collector_logfile() -> None:
+    try:
+        import logging
+        from logging.handlers import RotatingFileHandler
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        log_dir = os.path.join(base, "BESTLAPS", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "collector.log")
+        handler = RotatingFileHandler(log_path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger = logging.getLogger("bestlaps")
+        logger.setLevel(logging.INFO)
+        if not logger.handlers:
+            logger.addHandler(handler)
+    except Exception:
+        pass
+
+
+def _get_process_ram_mb() -> float:
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        hproc = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+            return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+_init_collector_logfile()
 
 if sys.platform == "win32":
     try:
@@ -35,10 +89,11 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.19.0"
+COLLECTOR_VERSION = "2.20.0"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz ultra-light recording (0% GPU, <0.4% CPU) + 360Hz _ST channels on iRacing
 RUNNING = True
+CLOUD_SYNC = DirectCloudSync()
 AUTH_SESSION_FILE = os.path.join(os.path.expanduser("~"), ".bestlaps_collector_session.json")
 AUTH_SESSION_TTL_SEC = 72 * 3600  # Keep authenticated session resilient for 72h even if browser tab sleeps
 PENDING_LAPS: list[dict[str, Any]] = []
@@ -175,6 +230,16 @@ async def ws_handler(websocket: Any) -> None:
                         AUTH_USER_NAME = str(cmd.get("userName") or "")
                         RECORDING_ENABLED = not UPDATE_REQUIRED
                         _save_persisted_auth(True, AUTH_USER_NAME)
+                        # Enable zero-browser direct cloud upload if session tokens were provided
+                        if cmd.get("supabaseUrl") and cmd.get("accessToken") and cmd.get("userId"):
+                            CLOUD_SYNC.configure_auth(
+                                supabase_url=str(cmd.get("supabaseUrl") or ""),
+                                anon_key=str(cmd.get("supabaseAnonKey") or ""),
+                                access_token=str(cmd.get("accessToken") or ""),
+                                refresh_token=str(cmd.get("refreshToken") or ""),
+                                user_id=str(cmd.get("userId") or ""),
+                                user_name=AUTH_USER_NAME,
+                            )
                         # Deliver any laps captured while browser tab was asleep
                         if PENDING_LAPS:
                             queued = list(PENDING_LAPS)
@@ -189,6 +254,7 @@ async def ws_handler(websocket: Any) -> None:
                         AUTH_USER_NAME = ""
                         RECORDING_ENABLED = False
                         _save_persisted_auth(False)
+                        CLOUD_SYNC.clear_auth()
                     print(f"[AUTH] authenticated={AUTH_AUTHENTICATED} user={AUTH_USER_NAME}")
                     await broadcast(
                         {
@@ -488,6 +554,8 @@ async def telemetry_loop() -> None:
                 if flushed_lap is not None and RECORDING_ENABLED:
                     if CLIENTS:
                         await broadcast({"type": "lap", "lap": flushed_lap})
+                    elif CLOUD_SYNC.is_configured():
+                        CLOUD_SYNC.enqueue_lap(flushed_lap)
                     else:
                         PENDING_LAPS.append(flushed_lap)
                         if len(PENDING_LAPS) > 10:
@@ -607,8 +675,12 @@ async def telemetry_loop() -> None:
             try:
                 if CLIENTS:
                     await broadcast({"type": "lap", "lap": result["completed_lap"]})
+                elif CLOUD_SYNC.is_configured():
+                    # Browser completely closed or asleep: persist & upload directly to Supabase cloud!
+                    CLOUD_SYNC.enqueue_lap(result["completed_lap"])
+                    print("[COLLECTOR] Browser closed — queued lap for Direct Cloud Sync!")
                 else:
-                    # Browser tab is asleep while racing: queue lap so it syncs automatically on wake!
+                    # Fallback in-memory queue until browser reconnects
                     PENDING_LAPS.append(result["completed_lap"])
                     if len(PENDING_LAPS) > 10:
                         del PENDING_LAPS[:-10]
@@ -1025,7 +1097,7 @@ def run_gui() -> None:
             ps_cmd = (
                 "netsh advfirewall firewall delete rule name='BESTLAPS Console UDP' > $null 2>&1; "
                 "netsh advfirewall firewall add rule name='BESTLAPS Console UDP' dir=in action=allow "
-                "protocol=UDP localport=5300,20777,20778,33739,33740 profile=any enable=yes"
+                f"protocol=UDP localport={ALL_COLLECTOR_UDP_PORTS} profile=any enable=yes"
             )
             ctypes.windll.shell32.ShellExecuteW(
                 None,
@@ -1935,6 +2007,7 @@ def run_gui() -> None:
     _prefs = _load_collector_prefs()
     startup_var = tk.BooleanVar(value=_is_windows_startup_enabled())
     tray_var = tk.BooleanVar(value=bool(_prefs.get("minimize_to_tray", True)))
+    auto_tray_race_var = tk.BooleanVar(value=bool(_prefs.get("auto_tray_on_track", True)))
     tray_icon_ref: list = [None]
 
     def _restore_from_tray(*_args) -> None:
@@ -2138,6 +2211,94 @@ def run_gui() -> None:
         _prefs["minimize_to_tray"] = bool(tray_var.get())
         _save_collector_prefs(_prefs)
 
+    def _on_toggle_auto_tray_race() -> None:
+        _prefs["auto_tray_on_track"] = bool(auto_tray_race_var.get())
+        _save_collector_prefs(_prefs)
+
+    def _open_autoconfig_modal() -> None:
+        results = run_all_sim_autoconfig()
+        modal = tk.Toplevel(root)
+        modal.title("⚡ Auto-Configurador & Diagnóstico - BESTLAPS Collector")
+        m_w = min(640, screen_w - 40)
+        m_h = min(460, screen_h - 60)
+        m_x = max(0, (screen_w - m_w) // 2)
+        m_y = max(0, (screen_h - m_h) // 2)
+        modal.geometry(f"{m_w}x{m_h}+{m_x}+{m_y}")
+        modal.configure(bg=BG)
+        modal.transient(root)
+        modal.grab_set()
+
+        tk.Label(
+            modal,
+            text="⚡ AUTO-CONFIGURADOR DE SIMULADORES (1 CLIQUE)",
+            font=(UI_FONT, 11, "bold"),
+            fg=CYAN,
+            bg=BG,
+        ).pack(pady=(14, 2))
+        tk.Label(
+            modal,
+            text="Verificação automática de arquivos de telemetria, plugins Shared Memory e portas UDP",
+            font=(UI_FONT, 8),
+            fg=MUTED,
+            bg=BG,
+        ).pack(pady=(0, 10))
+
+        list_frame = tk.Frame(modal, bg=BG)
+        list_frame.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        for item in results:
+            row_f = tk.Frame(list_frame, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+            row_f.pack(fill="x", pady=3)
+            st = item.get("status", "ok")
+            st_col = GREEN if st == "ok" else (AMBER if st == "warn" else MUTED)
+            st_icon = "✓" if st == "ok" else ("⚠" if st == "warn" else "•")
+            tk.Label(
+                row_f,
+                text=f"{st_icon} {item.get('sim', '')}",
+                font=(UI_FONT, 8, "bold"),
+                fg=st_col,
+                bg=CARD,
+                anchor="w",
+            ).pack(fill="x", padx=10, pady=(6, 1))
+            tk.Label(
+                row_f,
+                text=item.get("detail", ""),
+                font=(UI_FONT, 8),
+                fg="#CBD5E1",
+                bg=CARD,
+                anchor="w",
+                wraplength=m_w - 60,
+                justify="left",
+            ).pack(fill="x", padx=10, pady=(0, 6))
+
+        btn_bar = tk.Frame(modal, bg=BG)
+        btn_bar.pack(fill="x", padx=16, pady=(0, 12))
+        tk.Button(
+            btn_bar,
+            text="🔓 Liberar Todas as 10 Portas UDP no Firewall",
+            command=_open_console_firewall,
+            font=(UI_FONT, 8, "bold"),
+            fg="#09090B",
+            bg=AMBER,
+            activebackground="#D97706",
+            relief="flat",
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            btn_bar,
+            text="Fechar",
+            command=modal.destroy,
+            font=(UI_FONT, 8, "bold"),
+            fg="#FFFFFF",
+            bg="#27272A",
+            activebackground="#3F3F46",
+            relief="flat",
+            padx=16,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right")
+
     tk.Checkbutton(
         prefs_row,
         text="Iniciar com o Windows",
@@ -2150,7 +2311,7 @@ def run_gui() -> None:
         activeforeground="#FFFFFF",
         selectcolor="#0D0D10",
         cursor="hand2",
-    ).pack(side="left", padx=(0, 14))
+    ).pack(side="left", padx=(0, 12))
 
     tk.Checkbutton(
         prefs_row,
@@ -2164,7 +2325,36 @@ def run_gui() -> None:
         activeforeground="#FFFFFF",
         selectcolor="#0D0D10",
         cursor="hand2",
+    ).pack(side="left", padx=(0, 12))
+
+    tk.Checkbutton(
+        prefs_row,
+        text="Modo Corrida Silenciosa (auto-bandeja na pista)",
+        variable=auto_tray_race_var,
+        command=_on_toggle_auto_tray_race,
+        font=(UI_FONT, 8),
+        fg="#CBD5E1",
+        bg=CARD,
+        activebackground=CARD,
+        activeforeground="#FFFFFF",
+        selectcolor="#0D0D10",
+        cursor="hand2",
     ).pack(side="left")
+
+    tk.Button(
+        prefs_row,
+        text="⚡ Auto-Configurar Jogos",
+        command=_open_autoconfig_modal,
+        font=(UI_FONT, 8, "bold"),
+        fg=GREEN,
+        bg="#0D2B1A",
+        activebackground="#14532D",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=10,
+        pady=3,
+        cursor="hand2",
+    ).pack(side="right")
 
     # ── Supported Simulators (Game Covers) ───────────────────────────────────
     tk.Label(
@@ -2465,6 +2655,15 @@ def run_gui() -> None:
     check_upd_btn.pack(side="left", padx=(0, 8))
     check_upd_btn_ref[0] = check_upd_btn
 
+    health_var = tk.StringVar(value="RAM: -- MB • 0% GPU • Nuvem Direta")
+    tk.Label(
+        footer,
+        textvariable=health_var,
+        font=("Consolas", 8),
+        fg="#64748B",
+        bg=BG,
+    ).pack(side="left", padx=(6, 6))
+
     tk.Button(
         footer,
         text="Sair",
@@ -2598,10 +2797,22 @@ def run_gui() -> None:
         return ""
 
     last_conn_text = [""]
+    last_health_text = [""]
+    was_in_track_for_autotray = [False]
+    health_tick = [0]
 
     def sync_ui() -> None:
         next_delay_ms = 500
         try:
+            # Silent Race Mode: auto-minimize to tray when entering track (zero GUI CPU/GPU while racing!)
+            if ACC_IN_TRACK and not was_in_track_for_autotray[0]:
+                was_in_track_for_autotray[0] = True
+                if auto_tray_race_var.get() and root.state() == "normal":
+                    _ensure_tray_icon()
+                    root.withdraw()
+            elif not ACC_IN_TRACK and was_in_track_for_autotray[0]:
+                was_in_track_for_autotray[0] = False
+
             # Skip all GUI/process polling while minimized to tray (near-zero CPU while gaming!)
             try:
                 is_hidden = root.state() in ("withdrawn", "iconic")
@@ -2614,6 +2825,22 @@ def run_gui() -> None:
             if RECORDING_ENABLED != last_ui_state[0]:
                 last_ui_state[0] = RECORDING_ENABLED
                 apply_ui_state()
+
+            # Update lightweight health strip every ~2.5s
+            if health_tick[0] % 5 == 0:
+                ram_mb = _get_process_ram_mb()
+                cs = CLOUD_SYNC.get_status()
+                cloud_lbl = (
+                    f"Nuvem Direta ({cs['uploadedCount']}↑" + (f" · {cs['queueCount']} fila)" if cs["queueCount"] else ")")
+                    if cs["configured"]
+                    else "Nuvem via Navegador"
+                )
+                ram_str = f"RAM: {ram_mb:.0f} MB" if ram_mb > 0 else "Ultra-Leve"
+                h_txt = f"{ram_str} • 0% GPU • {cloud_lbl}"
+                if h_txt != last_health_text[0]:
+                    last_health_text[0] = h_txt
+                    health_var.set(h_txt)
+            health_tick[0] += 1
 
             # NEVER call CreateToolhelp32Snapshot while connected to a simulator (zero kernel micro-stutters!)
             # When idle, scan processes only once every ~4 seconds.
