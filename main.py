@@ -2227,59 +2227,42 @@ def run_gui() -> None:
         results = run_all_sim_autoconfig()
         modal = tk.Toplevel(root)
         modal.title("⚡ Auto-Configurador & Diagnóstico - BESTLAPS Collector")
-        m_w = min(640, screen_w - 40)
-        m_h = min(460, screen_h - 60)
+        m_w = min(int(round(740 * dpi_scale)), screen_w - 40)
+        m_h = min(int(round(620 * dpi_scale)), screen_h - 60)
         m_x = max(0, (screen_w - m_w) // 2)
         m_y = max(0, (screen_h - m_h) // 2)
         modal.geometry(f"{m_w}x{m_h}+{m_x}+{m_y}")
+        modal.minsize(min(540, screen_w - 60), min(420, screen_h - 80))
+        modal.resizable(True, True)
         modal.configure(bg=BG)
         modal.transient(root)
         modal.grab_set()
 
+        # Header
+        hdr_f = tk.Frame(modal, bg=BG)
+        hdr_f.pack(fill="x", padx=18, pady=(14, 10))
         tk.Label(
-            modal,
+            hdr_f,
             text="⚡ AUTO-CONFIGURADOR DE SIMULADORES (1 CLIQUE)",
             font=(UI_FONT, 11, "bold"),
             fg=CYAN,
             bg=BG,
-        ).pack(pady=(14, 2))
+            wraplength=m_w - 40,
+            justify="center",
+        ).pack(fill="x")
         tk.Label(
-            modal,
+            hdr_f,
             text="Verificação automática de arquivos de telemetria, plugins Shared Memory e portas UDP",
             font=(UI_FONT, 8),
             fg=MUTED,
             bg=BG,
-        ).pack(pady=(0, 10))
+            wraplength=m_w - 40,
+            justify="center",
+        ).pack(fill="x", pady=(3, 0))
 
-        list_frame = tk.Frame(modal, bg=BG)
-        list_frame.pack(fill="both", expand=True, padx=16, pady=(0, 10))
-        for item in results:
-            row_f = tk.Frame(list_frame, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-            row_f.pack(fill="x", pady=3)
-            st = item.get("status", "ok")
-            st_col = GREEN if st == "ok" else (AMBER if st == "warn" else MUTED)
-            st_icon = "✓" if st == "ok" else ("⚠" if st == "warn" else "•")
-            tk.Label(
-                row_f,
-                text=f"{st_icon} {item.get('sim', '')}",
-                font=(UI_FONT, 8, "bold"),
-                fg=st_col,
-                bg=CARD,
-                anchor="w",
-            ).pack(fill="x", padx=10, pady=(6, 1))
-            tk.Label(
-                row_f,
-                text=item.get("detail", ""),
-                font=(UI_FONT, 8),
-                fg="#CBD5E1",
-                bg=CARD,
-                anchor="w",
-                wraplength=m_w - 60,
-                justify="left",
-            ).pack(fill="x", padx=10, pady=(0, 6))
-
+        # Pack bottom button bar FIRST so it is ALWAYS visible and NEVER clipped
         btn_bar = tk.Frame(modal, bg=BG)
-        btn_bar.pack(fill="x", padx=16, pady=(0, 12))
+        btn_bar.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
         tk.Button(
             btn_bar,
             text="🔓 Liberar Todas as 10 Portas UDP no Firewall",
@@ -2306,6 +2289,77 @@ def run_gui() -> None:
             pady=6,
             cursor="hand2",
         ).pack(side="right")
+
+        # Scrollable middle container so zero items are ever cut off on any DPI or resolution
+        scroll_wrap = tk.Frame(modal, bg=BG)
+        scroll_wrap.pack(fill="both", expand=True, padx=18, pady=(0, 4))
+
+        ac_canvas = tk.Canvas(scroll_wrap, bg=BG, highlightthickness=0, bd=0)
+        ac_scroll = tk.Scrollbar(scroll_wrap, orient="vertical", command=ac_canvas.yview)
+        list_frame = tk.Frame(ac_canvas, bg=BG)
+
+        ac_win_id = ac_canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        ac_canvas.configure(yscrollcommand=ac_scroll.set)
+        ac_canvas.pack(side="left", fill="both", expand=True)
+        ac_scroll.pack(side="right", fill="y")
+
+        detail_labels: list[tk.Label] = []
+        for item in results:
+            row_f = tk.Frame(list_frame, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+            row_f.pack(fill="x", pady=3)
+            st = item.get("status", "ok")
+            st_col = GREEN if st == "ok" else (AMBER if st == "warn" else MUTED)
+            st_icon = "✓" if st == "ok" else ("⚠" if st == "warn" else "•")
+            tk.Label(
+                row_f,
+                text=f"{st_icon} {item.get('sim', '')}",
+                font=(UI_FONT, 8, "bold"),
+                fg=st_col,
+                bg=CARD,
+                anchor="w",
+            ).pack(fill="x", padx=10, pady=(6, 1))
+            dl = tk.Label(
+                row_f,
+                text=item.get("detail", ""),
+                font=(UI_FONT, 8),
+                fg="#CBD5E1",
+                bg=CARD,
+                anchor="w",
+                wraplength=max(320, m_w - 86),
+                justify="left",
+            )
+            dl.pack(fill="x", padx=10, pady=(0, 6))
+            detail_labels.append(dl)
+
+        def _sync_scroll_region(_evt=None) -> None:
+            ac_canvas.configure(scrollregion=ac_canvas.bbox("all"))
+
+        def _sync_canvas_width(evt) -> None:
+            ac_canvas.itemconfig(ac_win_id, width=evt.width)
+            new_wrap = max(260, evt.width - 28)
+            for dl in detail_labels:
+                try:
+                    dl.configure(wraplength=new_wrap)
+                except Exception:
+                    pass
+
+        def _on_mousewheel(evt) -> None:
+            try:
+                ac_canvas.yview_scroll(int(-1 * (evt.delta / 120)), "units")
+            except Exception:
+                pass
+
+        list_frame.bind("<Configure>", _sync_scroll_region)
+        ac_canvas.bind("<Configure>", _sync_canvas_width)
+        ac_canvas.bind("<MouseWheel>", _on_mousewheel)
+        list_frame.bind("<MouseWheel>", _on_mousewheel)
+
+        # Auto-fit modal height to content when it fits on screen
+        modal.update_idletasks()
+        needed_h = hdr_f.winfo_reqheight() + list_frame.winfo_reqheight() + btn_bar.winfo_reqheight() + 54
+        final_h = min(max(m_h, needed_h), screen_h - 60)
+        final_y = max(0, (screen_h - final_h) // 2)
+        modal.geometry(f"{m_w}x{final_h}+{m_x}+{final_y}")
 
     tk.Checkbutton(
         prefs_row,
