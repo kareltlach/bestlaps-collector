@@ -115,10 +115,28 @@ class ACCSharedMemoryReader:
         self._beamng = BeamNGUDPReader()
         self._kartkraft = KartKraftUDPReader()
         self._rbr = RBRUDPReader()
+        self._alt_readers = (
+            self._ac_evo,
+            self._lmu,
+            self._iracing,
+            self._ams2,
+            self._raceroom,
+            self._gt7,
+            self._forza,
+            self._f1,
+            self._dirt,
+            self._rf2,
+            self._ea_wrc,
+            self._beamng,
+            self._kartkraft,
+            self._rbr,
+        )
+        self._active_alt_reader = None
+        self._alt_miss_ticks: int = 0
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
-        self._acr_check_counter: int = 0
+        self._acr_checked_once: bool = False
         self._is_ac_rally: bool = False
 
     @staticmethod
@@ -182,49 +200,31 @@ class ACCSharedMemoryReader:
         self._graphics.close()
         self._static.close()
         self._connected = False
+        self._acr_checked_once = False
+        self._is_ac_rally = False
 
     def read(self) -> Optional[ACCSnapshot]:
+        # Fast path: if a non-ACC simulator is pinned active, ONLY poll that simulator (zero wasted syscalls on 14 other games!)
+        if self._active_alt_reader is not None:
+            snap = self._active_alt_reader.read()
+            if snap is not None:
+                self._alt_miss_ticks = 0
+                return snap
+            self._alt_miss_ticks += 1
+            if self._alt_miss_ticks < 45:
+                return None
+            # Simulator disconnected or went completely silent: unpin so auto-detect can find another sim
+            self._active_alt_reader = None
+            self._alt_miss_ticks = 0
+
         if not self._connected and not self.connect():
-            ac_evo_snap = self._ac_evo.read()
-            if ac_evo_snap is not None:
-                return ac_evo_snap
-            lmu_snap = self._lmu.read()
-            if lmu_snap is not None:
-                return lmu_snap
-            ir_snap = self._iracing.read()
-            if ir_snap is not None:
-                return ir_snap
-            ams2_snap = self._ams2.read()
-            if ams2_snap is not None:
-                return ams2_snap
-            rrre_snap = self._raceroom.read()
-            if rrre_snap is not None:
-                return rrre_snap
-            gt7_snap = self._gt7.read()
-            if gt7_snap is not None:
-                return gt7_snap
-            forza_snap = self._forza.read()
-            if forza_snap is not None:
-                return forza_snap
-            f1_snap = self._f1.read()
-            if f1_snap is not None:
-                return f1_snap
-            dirt_snap = self._dirt.read()
-            if dirt_snap is not None:
-                return dirt_snap
-            rf2_snap = self._rf2.read()
-            if rf2_snap is not None:
-                return rf2_snap
-            wrc_snap = self._ea_wrc.read()
-            if wrc_snap is not None:
-                return wrc_snap
-            beamng_snap = self._beamng.read()
-            if beamng_snap is not None:
-                return beamng_snap
-            kk_snap = self._kartkraft.read()
-            if kk_snap is not None:
-                return kk_snap
-            return self._rbr.read()
+            for alt in self._alt_readers:
+                alt_snap = alt.read()
+                if alt_snap is not None:
+                    self._active_alt_reader = alt
+                    self._alt_miss_ticks = 0
+                    return alt_snap
+            return None
 
         try:
             physics = self._physics.read_struct(SPageFilePhysics)
@@ -237,16 +237,18 @@ class ACCSharedMemoryReader:
             pkt = int(physics.packetId) + int(graphics.packetId)
             if pkt == self._last_packet_id:
                 self._stale_ticks += 1
-                if self._stale_ticks > 60:
-                    # Check if another simulator became active -> switch immediately!
-                    for alt in (self._ac_evo, self._rf2, self._lmu, self._iracing, self._ams2, self._raceroom, self._gt7, self._forza, self._f1, self._dirt, self._ea_wrc, self._beamng, self._kartkraft, self._rbr):
+                if self._stale_ticks > 60 and self._stale_ticks % 20 == 0:
+                    # Check if another simulator became active -> switch & pin immediately!
+                    for alt in self._alt_readers:
                         alt_snap = alt.read()
                         if alt_snap is not None:
                             self._stale_ticks = 0
                             self._last_packet_id = -1
                             self.close()
+                            self._active_alt_reader = alt
+                            self._alt_miss_ticks = 0
                             return alt_snap
-                if self._stale_ticks > 400:
+                if self._stale_ticks > 300:
                     # Game closed or frozen: release handles so other sims can be detected
                     self._stale_ticks = 0
                     self._last_packet_id = -1
@@ -256,10 +258,10 @@ class ACCSharedMemoryReader:
                 self._last_packet_id = pkt
                 self._stale_ticks = 0
 
-            # Distinguish Assetto Corsa Rally (acr.exe) which shares Local\acpmf_* with ACC
-            if self._acr_check_counter % 120 == 0:
+            # Distinguish Assetto Corsa Rally (acr.exe) ONCE on connect (avoids CreateToolhelp32Snapshot kernel locks while racing!)
+            if not self._acr_checked_once:
                 self._is_ac_rally = self._is_acr_process_running()
-            self._acr_check_counter += 1
+                self._acr_checked_once = True
             if self._is_ac_rally:
                 static.smVersion = "AC Rally"
                 # AC Rally leaves graphics.status == 0 (AC_OFF) and isValidLap == 0 even when live on stage!

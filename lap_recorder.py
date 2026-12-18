@@ -103,7 +103,7 @@ class LapRecorder:
         self._pit_service_accum_ms: int = 0
         self._pit_box_point: Optional[Dict[str, float]] = None
         self._pending_pit_stop: Optional[Dict[str, Any]] = None
-        self._hd_recorder = HdLapRecorder(target_hz=400)
+        self._hd_recorder = HdLapRecorder(target_hz=100)
         self._incident_detector = IncidentDetector()
         self._validity_tracker = LapValidityTracker()
         # Universal Tournament Collision & Clean-Race Scoring Engine (desacoplado, non-blocking)
@@ -713,6 +713,8 @@ class LapRecorder:
             ):
                 self._last_recorded_frame_sig = frame_sig
                 self._points.append(live_point)
+                if len(self._points) > 24000:
+                    del self._points[:4000]
                 self._hd_recorder.push_sample(
                     live_point,
                     {
@@ -1270,19 +1272,37 @@ class LapRecorder:
             f"{_format_lap_time_filename(lap_time_ms)}.json"
         )
         filepath = self.laps_dir / filename
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(lap_data, f)
-
-        print(
-            f"[LAP SAVED] {track} | {car} | {lap_time_ms / 1000:.3f}s | "
-            f"Valid={self._lap_is_valid} | Points={len(sorted_points)} -> {filepath.name}"
-        )
         hd_packet = self._hd_recorder.finalize_lap(lap_data["id"], lap_time_ms)
         if hd_packet is not None:
             lap_data["hdPacket"] = hd_packet
             lap_data["hdSampleRateHz"] = hd_packet["sampleRateHz"]
             lap_data["hdChannels"] = hd_packet["channels"]
             lap_data["hdSizeBytes"] = hd_packet["sizeBytes"]
+
+        # Non-blocking local backup write + keep only 15 latest local JSON files (zero S/F stutter & bounded disk/RAM)
+        try:
+            import threading as _th
+            _lap_copy = {k: v for k, v in lap_data.items() if k != "hdPacket"}
+            _laps_dir = self.laps_dir
+
+            def _write_backup() -> None:
+                try:
+                    with open(filepath, "w", encoding="utf-8") as f:
+                        json.dump(_lap_copy, f, separators=(",", ":"))
+                    existing = sorted(_laps_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    for old_p in existing[15:]:
+                        old_p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+            _th.Thread(target=_write_backup, daemon=True).start()
+        except Exception:
+            pass
+
+        print(
+            f"[LAP SAVED] {track} | {car} | {lap_time_ms / 1000:.3f}s | "
+            f"Valid={self._lap_is_valid} | Points={len(sorted_points)} -> {filepath.name}"
+        )
 
         self._pending_pit_stop = None
         return lap_data

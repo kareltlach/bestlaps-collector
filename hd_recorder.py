@@ -92,9 +92,9 @@ class HdLapRecorder:
 
         self._buffer.append(sample)
 
-        # Limite de segurança (~15 min a 100Hz = 90k pontos)
-        if len(self._buffer) > 90000:
-            self._buffer = self._buffer[-90000:]
+        # Limite de segurança (~4 min a 100Hz = 24k pontos — mantém RAM ultra-baixa)
+        if len(self._buffer) > 24000:
+            del self._buffer[:4000]
 
     def finalize_lap(self, lap_id: str, lap_time_ms: int = 0) -> Optional[Dict[str, Any]]:
         """Compacta a volta atual em .blap.gz, salva backup local e retorna metadados + base64."""
@@ -121,13 +121,16 @@ class HdLapRecorder:
         }
 
         raw_bytes = json.dumps(packet, separators=(",", ":")).encode("utf-8")
-        gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+        gz_bytes = gzip.compress(raw_bytes, compresslevel=3)
 
-        # Backup local offline (resiliência)
+        # Backup local offline com rotação (mantém no máximo 15 arquivos recentes)
         try:
             safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(lap_id))
             out_path = self.storage_dir / f"{safe_id}_{int(time.time())}.blap.gz"
             out_path.write_bytes(gz_bytes)
+            existing = sorted(self.storage_dir.glob("*.blap.gz"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_f in existing[15:]:
+                old_f.unlink(missing_ok=True)
         except Exception:
             pass
 
