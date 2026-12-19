@@ -79,7 +79,8 @@ class OverlayTelemetryNormalizer:
         dt = max(0.005, min(0.5, ts - self._last_ts)) if self._last_ts > 0 else 0.05
         self._last_ts = ts
 
-        pt = live.get("point") if isinstance(live.get("point"), dict) else {}
+        raw_pt = live.get("point")
+        pt: Dict[str, Any] = dict(raw_pt) if isinstance(raw_pt, dict) else {}
 
         # 1. Core inputs & Cockpit (Painel do Carro, Input Trace, Pedais & Volante)
         speed_kmh = max(0.0, _finite(pt.get("speed", live.get("speed", 0.0)), 0.0))
@@ -97,7 +98,9 @@ class OverlayTelemetryNormalizer:
         brake_pct = _norm_pedal_pct(pt.get("brake", live.get("brake", 0.0)))
         clutch_pct = _norm_pedal_pct(pt.get("clutch", live.get("clutch", 0.0)))
         brake_norm = brake_pct / 100.0
-        steer = max(-1.0, min(1.0, _finite(pt.get("steer", live.get("steer", 0.0)), 0.0)))
+        raw_steer = _finite(pt.get("steer", live.get("steer", 0.0)), 0.0)
+        # Convert recorded degrees (e.g. -270..+270) proportionally to [-1..1] instead of clipping at ±1°!
+        steer = max(-1.0, min(1.0, raw_steer / 270.0 if abs(raw_steer) > 1.25 else raw_steer))
         gear = int(_finite(pt.get("gear", live.get("gear", 0)), 0))
 
         # 2. G-Force (derived from Δv/Δt and speed*steer if simulator omits native G sensors)
@@ -178,7 +181,7 @@ class OverlayTelemetryNormalizer:
         live.setdefault("nearby_cars", [])
         live.setdefault("radar_alert", "FREE")
 
-        if isinstance(pt, dict):
+        if isinstance(raw_pt, dict):
             pt["speed"] = round(speed_kmh, 1)
             pt["rpm"] = round(rpm, 0)
             pt["gear"] = gear
@@ -187,6 +190,7 @@ class OverlayTelemetryNormalizer:
             pt["brake"] = round(brake_pct, 1)
             pt["clutch"] = round(clutch_pct, 1)
             pt["steer"] = round(steer, 3)
+            pt["steerDeg"] = round(raw_steer if abs(raw_steer) > 1.25 else steer * 270.0, 2)
             pt["gLat"] = round(g_lat, 2)
             pt["gLong"] = round(g_long, 2)
             pt["trailBraking"] = trail_braking

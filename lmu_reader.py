@@ -973,8 +973,9 @@ class LMUSharedMemoryReader:
         if not self._ensure_native_open():
             return None
         try:
-            # Copy directly from mapped view
-            layout = LMUSharedMemoryLayout.from_address(self._native_view)
+            # Snapshot copy prevents mid-frame struct tearing while LMU physics thread writes LMU_Data
+            native_buf = (ctypes.c_char * self._native_size).from_address(self._native_view)
+            layout = LMUSharedMemoryLayout.from_buffer_copy(native_buf)
             data = layout.data
             telem_block = data.telemetry
             scoring_block = data.scoring

@@ -779,7 +779,8 @@ class LapRecorder:
                 "isValidLap": self._lap_is_valid,
                 "airTemp": round(float(p.airTemp), 1),
                 "roadTemp": round(float(p.roadTemp), 1),
-                "point": live_point,
+                # Shallow copy prevents overlay normalizers from mutating recorded points in self._points
+                "point": dict(live_point),
             },
             "completed_lap": completed_lap,
         }
