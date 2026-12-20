@@ -16,6 +16,11 @@ import websockets
 
 from acc_reader import ACCSharedMemoryReader
 from cloud_sync import DirectCloudSync
+try:
+    from directinput_ffb import DirectInputFfbEngine
+    DIRECTINPUT_FFB = DirectInputFfbEngine()
+except Exception:
+    DIRECTINPUT_FFB = None
 from lap_recorder import LapRecorder
 from sim_autoconfig import ALL_COLLECTOR_UDP_PORTS, run_all_sim_autoconfig
 
@@ -230,6 +235,35 @@ async def ws_handler(websocket: Any) -> None:
         async for raw_msg in websocket:
             try:
                 cmd = json.loads(raw_msg)
+                if cmd.get("type") == "sim3d_ffb":
+                    if DIRECTINPUT_FFB is not None:
+                        DIRECTINPUT_FFB.set_torque(
+                            torque=float(cmd.get("torque", 0.0)),
+                            kerb=float(cmd.get("kerb", 0.0)),
+                            abs_pulse=float(cmd.get("abs", 0.0)),
+                            impact=float(cmd.get("impact", 0.0)),
+                            min_force=float(cmd.get("minForce", 0.0)),
+                            invert=bool(cmd.get("invert", False)),
+                        )
+                    continue
+                if cmd.get("type") == "sim3d_ffb_test":
+                    ok = False
+                    if DIRECTINPUT_FFB is not None:
+                        ok = DIRECTINPUT_FFB.trigger_test_pulse(
+                            strength=float(cmd.get("strength", 0.55)),
+                            invert=bool(cmd.get("invert", False)),
+                        )
+                    st = DIRECTINPUT_FFB.get_status() if DIRECTINPUT_FFB is not None else {"available": False, "deviceName": None}
+                    await websocket.send(json.dumps({"type": "sim3d_ffb_status", "tested": ok, **st}))
+                    continue
+                if cmd.get("type") == "sim3d_ffb_stop":
+                    if DIRECTINPUT_FFB is not None:
+                        DIRECTINPUT_FFB.stop_torque()
+                    continue
+                if cmd.get("type") == "sim3d_ffb_status_req":
+                    st = DIRECTINPUT_FFB.get_status() if DIRECTINPUT_FFB is not None else {"available": False, "deviceName": None}
+                    await websocket.send(json.dumps({"type": "sim3d_ffb_status", **st}))
+                    continue
                 if cmd.get("type") == "auth_state":
                     is_auth = bool(cmd.get("authenticated", False))
                     explicit_logout = bool(cmd.get("explicitLogout", False))
