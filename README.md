@@ -8,8 +8,8 @@
 
 # BESTLAPS Telemetry Collector
 
-**Open-source zero-FPS-loss motorsport telemetry engine for [BESTLAPS](https://bestlaps.pro)**  
-Unifying **19 Sim Racing titles** (PC, PlayStation & Xbox) and **real-world motorsport hardware** (FuelTech, Racelogic VBOX, OBD-II, CAN Bus / `.DBC` / J1939 & 22 OEM/ECU brand plugins) with **~34 MB RAM**, **0% GPU impact**, `< 0.4%` CPU usage, **Browser-Free Direct Cloud Upload**, and **1-Click Simulator Auto-Configuration**.
+**Open-source zero-FPS-loss motorsport telemetry engine for [BESTLAPS v2.22.0](https://bestlaps.pro)**  
+Unifying **19 Sim Racing titles** (PC, PlayStation & Xbox) at maximum native Hz and **real-world motorsport hardware** (FuelTech, Racelogic VBOX, OBD-II, CAN Bus / `.DBC` / J1939 & 22 OEM/ECU brand plugins) with **~34 MB RAM**, **0% GPU impact**, `< 0.4%` CPU usage, **Browser-Free Direct Cloud Upload**, and **1-Click Simulator Auto-Configuration** — feeding BESTLAPS Studio PRO (120+ FPS 3D Replay & Satellite 3D), BESTLAPS 3D Simulator, and BESTLAPS AI Race Engineer.
 
 [![Official Platform](https://img.shields.io/badge/Platform-bestlaps.pro-EF4444?style=for-the-badge)](https://bestlaps.pro)
 [![Release](https://img.shields.io/badge/Version-v2.21.0-00E5FF?style=for-the-badge)](https://bestlaps.pro/downloads/collector-version.json)
@@ -134,9 +134,10 @@ flowchart TB
         DISK["Persistent Queue & Logs\n%LOCALAPPDATA%/BESTLAPS/"]
     end
 
-    subgraph CLOUD["BESTLAPS Platform & Supabase Cloud (https://bestlaps.pro)"]
-        STUDIO["Studio PRO (138+ Channels)\n3D Replay · Satellite 3D · Ferrari F1 Audio"]
-        AI["BESTLAPS AI Race Engineer\nCorner-by-Corner Coaching & Setups"]
+    subgraph CLOUD["BESTLAPS Platform v2.22.0 & Supabase Cloud (https://bestlaps.pro)"]
+        STUDIO["Studio PRO (138+ Channels)\n120+ FPS 3D Replay · Satellite 3D · Real Audio"]
+        SIM["BESTLAPS 3D Simulator\n240 Hz Physics · AC EVO Render · Multiplayer 3D"]
+        AI["BESTLAPS AI & Master Track Engineer\nCorner-by-Corner Coaching & Setups"]
         COMP["Global Rankings · Tournaments\nLive Pit-Wall 4G/5G · Teams"]
     end
 
