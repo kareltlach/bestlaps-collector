@@ -21,6 +21,11 @@ try:
     DIRECTINPUT_FFB = DirectInputFfbEngine()
 except Exception:
     DIRECTINPUT_FFB = None
+try:
+    from sim3d_dash_bridge import Sim3DDashBridge
+    SIM3D_DASH_BRIDGE = Sim3DDashBridge()
+except Exception:
+    SIM3D_DASH_BRIDGE = None
 from lap_recorder import LapRecorder
 from sim_autoconfig import ALL_COLLECTOR_UDP_PORTS, run_all_sim_autoconfig
 
@@ -259,6 +264,12 @@ async def ws_handler(websocket: Any) -> None:
                 if cmd.get("type") == "sim3d_ffb_stop":
                     if DIRECTINPUT_FFB is not None:
                         DIRECTINPUT_FFB.stop_torque()
+                    if SIM3D_DASH_BRIDGE is not None:
+                        SIM3D_DASH_BRIDGE.stop()
+                    continue
+                if cmd.get("type") == "sim3d_telemetry":
+                    if SIM3D_DASH_BRIDGE is not None and not ACC_CONNECTED:
+                        SIM3D_DASH_BRIDGE.publish(cmd)
                     continue
                 if cmd.get("type") == "sim3d_ffb_status_req":
                     st = DIRECTINPUT_FFB.get_status() if DIRECTINPUT_FFB is not None else {"available": False, "deviceName": None}
