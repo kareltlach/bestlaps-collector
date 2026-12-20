@@ -12,13 +12,13 @@
 Unifying **19 Sim Racing titles** (PC, PlayStation & Xbox) at maximum native Hz and **real-world motorsport hardware** (FuelTech, Racelogic VBOX, OBD-II, CAN Bus / `.DBC` / J1939 & 22 OEM/ECU brand plugins) with **~34 MB RAM**, **0% GPU impact**, `< 0.4%` CPU usage, **Browser-Free Direct Cloud Upload**, and **1-Click Simulator Auto-Configuration** — feeding BESTLAPS Studio PRO (120+ FPS 3D Replay & Satellite 3D), BESTLAPS 3D Simulator, and BESTLAPS AI Race Engineer.
 
 [![Official Platform](https://img.shields.io/badge/Platform-bestlaps.pro-EF4444?style=for-the-badge)](https://bestlaps.pro)
-[![Release](https://img.shields.io/badge/Version-v2.21.0-00E5FF?style=for-the-badge)](https://bestlaps.pro/downloads/collector-version.json)
+[![Release](https://img.shields.io/badge/Version-v2.22.0-00E5FF?style=for-the-badge)](https://bestlaps.pro/downloads/collector-version.json)
 [![Simulators](https://img.shields.io/badge/Simulators-19%20Titles-22C55E?style=for-the-badge)](#supported-simulators-19-titles)
 [![Circuits](https://img.shields.io/badge/Racelogic%20GPS-1%2C080%2B%20Circuits%20%C2%B7%2075%20Countries-F59E0B?style=for-the-badge)](#global-racelogic-track-map-database-1080-circuits)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 
-[**Download BestLapCollector.exe (v2.21.0)**](https://bestlaps.pro/downloads/BestLapCollector.exe) · [**Launch BESTLAPS**](https://bestlaps.pro) · [**SHA-256 Manifest**](https://bestlaps.pro/downloads/collector-version.json) · [**Privacy Policy**](PRIVACY.md)
+[**Download BestLapCollector.exe (v2.22.0)**](https://bestlaps.pro/downloads/BestLapCollector.exe) · [**Launch BESTLAPS**](https://bestlaps.pro) · [**SHA-256 Manifest**](https://bestlaps.pro/downloads/collector-version.json) · [**Privacy Policy**](PRIVACY.md)
 
 </div>
 
@@ -53,6 +53,7 @@ Unifying **19 Sim Racing titles** (PC, PlayStation & Xbox) at maximum native Hz 
 
 | Capability | Specification (`v2.21.0`) |
 | :--- | :--- |
+| **DirectInput FFB (`v2.22.0`)** | Native Win32 `dinput8.dll` **120 Hz Constant Force** torque (`directinput_ffb.py`) for **all DD/Belt/Gear wheels** (Simagic, Fanatec, Moza, Logitech, Thrustmaster, Simucube, Asetek, VRS, Cammus) with 420ms safety watchdog |
 | **Footprint & Priority** | **`~34 MB` RAM** · **`0%` GPU** · `< 0.4%` CPU · Windows **`BELOW_NORMAL_PRIORITY_CLASS`** (`0x4000`) |
 | **Sampling Frequency** | `90–100 Hz` active-pinned polling · **`360 Hz`** native `_ST` sub-tick channels (iRacing 3D RK2) · up to **`400 Hz`** real-world ECU/CAN |
 | **Sim Racing Coverage** | **19 simulators** across Windows PC, PlayStation 5/4, and Xbox with pinned auto-detection & **1-Click Auto-Configurator** |
@@ -272,6 +273,7 @@ The collector includes a built-in native overlay host (`overlay_window.py`) powe
 ```text
 collector/
 ├── main.py                         # Entry point, Tkinter GUI, Silent Race Mode, Health Strip, WS Server (ws:8765)
+├── directinput_ffb.py              # Native Win32 dinput8.dll 120 Hz DirectInput Force Feedback engine (all DD/Belt wheels)
 ├── cloud_sync.py                   # Browser-free Direct Cloud Sync, persistent disk queue & auto Supabase JWT refresh
 ├── sim_autoconfig.py               # 1-Click Simulator Auto-Configurator (WRC, DiRT 1/2, ACC, rF2/LMU) & 10-Port Firewall
 ├── acc_reader.py                   # Active-pinned multi-sim coordinator + ACC / AC / AC Rally Shared Memory reader
