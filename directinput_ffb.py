@@ -422,8 +422,9 @@ class DirectInputFfbEngine:
                 wintypes.LPVOID,
             ]
             hinst = kernel32.GetModuleHandleW(None)
+            # Top-level hidden WS_OVERLAPPEDWINDOW owned by this process -> required for DirectInput FFB!
             hwnd = user32.CreateWindowExW(
-                0, "STATIC", "BestlapsFfbHost", 0, 0, 0, 1, 1, None, None, hinst, None
+                0, "STATIC", "BestlapsFfbHost", 0x00CF0000, 0, 0, 100, 100, None, None, hinst, None
             )
             if hwnd:
                 self._hwnd = int(hwnd)
@@ -730,23 +731,36 @@ class DirectInputFfbEngine:
             eff = DIEFFECT()
             eff.dwSize = ctypes.sizeof(DIEFFECT)
             eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+            eff.dwDuration = INFINITE
+            eff.dwSamplePeriod = 0
+            eff.dwGain = 10000
+            eff.dwTriggerButton = DIEB_NOTRIGGER
+            eff.dwTriggerRepeatInterval = 0
             eff.cAxes = 1
             eff.rgdwAxes = axes
             eff.rglDirection = dirs
+            eff.lpEnvelope = None
             eff.cbTypeSpecificParams = ctypes.sizeof(DICONSTANTFORCE)
             eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cf), ctypes.c_void_p)
+            eff.dwStartDelay = 0
             set_params = _vtable_call(self._effect, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
+            # CRITICAL: Must use DIEP_TYPESPECIFICPARAMS | DIEP_START (verified live on Simagic Alpha EVO:
+            # DIEP_NORESTART returns hr=0x3 DI_DOWNLOADSKIPPED and zero motor torque; DIEP_START returns hr=0x0!)
             hr = set_params(
                 self._effect,
                 ctypes.byref(eff),
-                DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART,
+                DIEP_TYPESPECIFICPARAMS | DIEP_START,
             )
-            if hr in (DIERR_INPUTLOST, DIERR_NOTACQUIRED):
+            if hr in (DIERR_INPUTLOST, DIERR_NOTACQUIRED) or hr < 0:
                 acquire = _vtable_call(self._device, 7, ctypes.c_long)
-                acquire(self._device)
+                hr_acq = acquire(self._device)
+                if hr_acq < 0:
+                    # Wheelbase was powered off or unplugged -> release so loop re-detects cleanly when back online
+                    self._release_com()
+                    return False
                 send_ff = _vtable_call(self._device, 22, ctypes.c_long, wintypes.DWORD)
                 send_ff(self._device, DISFFC_SETACTUATORSON)
-                set_params(self._effect, ctypes.byref(eff), DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_START)
+                set_params(self._effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_START)
             return True
         except Exception:
             return False
@@ -762,13 +776,20 @@ class DirectInputFfbEngine:
             eff = DIEFFECT()
             eff.dwSize = ctypes.sizeof(DIEFFECT)
             eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+            eff.dwDuration = INFINITE
+            eff.dwSamplePeriod = 0
+            eff.dwGain = 10000
+            eff.dwTriggerButton = DIEB_NOTRIGGER
+            eff.dwTriggerRepeatInterval = 0
             eff.cAxes = 1
             eff.rgdwAxes = axes
             eff.rglDirection = dirs
+            eff.lpEnvelope = None
             eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
             eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
+            eff.dwStartDelay = 0
             set_params = _vtable_call(self._damper_effect, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
-            set_params(self._damper_effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART)
+            set_params(self._damper_effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_START)
         except Exception:
             pass
 

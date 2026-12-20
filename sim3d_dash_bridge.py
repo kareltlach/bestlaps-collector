@@ -123,17 +123,36 @@ class Sim3DDashBridge:
         except Exception:
             pass
 
+    def is_active(self, timeout_sec: float = 2.5) -> bool:
+        if not self._active:
+            return False
+        age_sec = (time.perf_counter() * 1000.0 - self._last_update_ms) / 1000.0
+        if age_sec > timeout_sec:
+            self.stop()
+            return False
+        return True
+
     def stop(self) -> None:
-        if not self._active or self._mm_gfx is None:
+        if not self._active and self._mm_phys is None:
             return
-        try:
-            gx = SPageFileGraphic()
-            gx.status = 0  # AC_OFF
-            self._mm_gfx.seek(0)
-            self._mm_gfx.write(bytes(gx))
-        except Exception:
-            pass
+        if self._mm_gfx is not None:
+            try:
+                gx = SPageFileGraphic()
+                gx.status = 0  # AC_OFF
+                self._mm_gfx.seek(0)
+                self._mm_gfx.write(bytes(gx))
+            except Exception:
+                pass
         self._active = False
+        # Close mappings so acc_reader never sees stale Local\acpmf_* after exiting Simulador 3D
+        for attr in ("_mm_phys", "_mm_gfx", "_mm_stat"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     def close(self) -> None:
         self.stop()

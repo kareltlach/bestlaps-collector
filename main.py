@@ -269,7 +269,9 @@ async def ws_handler(websocket: Any) -> None:
                         SIM3D_DASH_BRIDGE.stop()
                     continue
                 if cmd.get("type") == "sim3d_telemetry":
-                    if SIM3D_DASH_BRIDGE is not None and not ACC_CONNECTED:
+                    # Publish to AC Shared Memory for SimPro Manager 3 / Magic Dash 4 / SimHub whenever no OTHER real sim is active
+                    other_real_sim = ACC_CONNECTED and ACTIVE_GAME not in ("", "BESTLAPS Sim 3D")
+                    if SIM3D_DASH_BRIDGE is not None and not other_real_sim:
                         SIM3D_DASH_BRIDGE.publish(cmd)
                     continue
                 if cmd.get("type") == "sim3d_ffb_status_req":
@@ -596,6 +598,20 @@ async def telemetry_loop() -> None:
             await broadcast(
                 {"type": "status", "connected": ACC_CONNECTED, "inTrack": ACC_IN_TRACK, "recording": RECORDING_ENABLED}
             )
+        # If Simulador 3D BESTLAPS is actively driving, identify it cleanly as "BESTLAPS Sim 3D"
+        # and do NOT read our own AC Shared Memory bridge as ACC!
+        if SIM3D_DASH_BRIDGE is not None and SIM3D_DASH_BRIDGE.is_active():
+            was_connected = ACC_CONNECTED and ACTIVE_GAME == "BESTLAPS Sim 3D"
+            ACC_CONNECTED = True
+            ACC_IN_TRACK = True
+            ACTIVE_GAME = "BESTLAPS Sim 3D"
+            if not was_connected:
+                await broadcast(
+                    {"type": "status", "connected": True, "inTrack": True, "recording": RECORDING_ENABLED, "game": "BESTLAPS Sim 3D"}
+                )
+            await asyncio.sleep(0.05)
+            continue
+
         try:
             snap = reader.read()
         except Exception as exc:
@@ -2498,6 +2514,7 @@ def run_gui() -> None:
         ("rFactor 2", "BETA", AMBER, "#2A2112", "PC · 180Hz", "assets/rfactor2.jpg"),
         ("KartKraft", "BETA", AMBER, "#2A2112", "PC · UDP 5000", "assets/kartkraft.jpg"),
         ("RBR", "BETA", AMBER, "#2A2112", "PC · NGP 6776", "assets/rbr.jpg"),
+        ("BESTLAPS", "3D SIM", GREEN, "#0D2B1A", "Web · 240Hz FFB", "assets/bestlaps_sim3d.png"),
     ]
     cover_refs: list[ImageTk.PhotoImage] = []
     sim_card_widgets: dict[str, tuple[tk.Frame, tk.Label, str, str, str]] = {}
@@ -2887,6 +2904,8 @@ def run_gui() -> None:
         g = (game_str or "").strip().upper()
         if not g:
             return ""
+        if g.startswith("BESTLAPS"):
+            return "BESTLAPS"
         if g in ("F1 24", "F1_24"):
             return "F1 24"
         if g in ("F1 25", "F1_25", "F1"):
