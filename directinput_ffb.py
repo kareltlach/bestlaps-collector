@@ -157,6 +157,40 @@ if sys.platform == "win32":
             ("lDeadBand", wintypes.LONG),
         ]
 
+    class DIDEVCAPS(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("dwDevType", wintypes.DWORD),
+            ("dwAxes", wintypes.DWORD),
+            ("dwButtons", wintypes.DWORD),
+            ("dwPOVs", wintypes.DWORD),
+            ("dwFFSamplePeriod", wintypes.DWORD),
+            ("dwFFMinTimeResolution", wintypes.DWORD),
+            ("dwFirmwareRevision", wintypes.DWORD),
+            ("dwHardwareRevision", wintypes.DWORD),
+            ("dwFFDriverVersion", wintypes.DWORD),
+        ]
+
+    class DIDEVICEOBJECTINSTANCEW(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("guidType", GUID),
+            ("dwOfs", wintypes.DWORD),
+            ("dwType", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("tszName", wintypes.WCHAR * 260),
+            ("dwFFMaxForce", wintypes.DWORD),
+            ("dwFFForceResolution", wintypes.DWORD),
+            ("wCollectionNumber", wintypes.WORD),
+            ("wDesignatorIndex", wintypes.WORD),
+            ("wUsagePage", wintypes.WORD),
+            ("wUsage", wintypes.WORD),
+            ("dwDimension", wintypes.DWORD),
+            ("wExponent", wintypes.WORD),
+            ("wReportId", wintypes.WORD),
+        ]
+
     class DIEFFECT(ctypes.Structure):
         _fields_ = [
             ("dwSize", wintypes.DWORD),
@@ -225,6 +259,50 @@ def _score_wheel_name(name: str) -> int:
     return score
 
 
+def _classify_di_role(name: str, has_ffb: bool) -> str:
+    low = name.lower()
+    if any(k in low for k in ("pedal", "p2000", "p1000", "p700", "p500", "heusinkveld", "simjack", "simsonn", "sr-p", "crp", "t-lcm", "tlcm", "v3 pedal", "csl pedal")):
+        return "pedals"
+    if any(k in low for k in ("shifter", "ds-8x", "q1s", "th8a", "h-pattern", "sequential", "cambio")):
+        return "shifter"
+    if any(k in low for k in ("handbrake", "tb-1", "tb-rs", "tss handbrake")):
+        return "handbrake"
+    if not has_ffb and any(k in low for k in ("zeus", "gt neo", "fx pro", "gt pro", "gts", "gtc", "cube controls", "gsi", "ascher", "turn racing", "rim", "formula wheel")):
+        return "wheel_rim"
+    if has_ffb or _score_wheel_name(name) > 0:
+        return "wheelbase"
+    return "gamepad"
+
+
+def _detect_brand_label(name: str) -> str:
+    low = name.lower()
+    if "simagic" in low or "alpha" in low or "zeus" in low or "p700" in low or "p1000" in low or "p2000" in low:
+        return "SIMAGIC"
+    if "fanatec" in low or "csl" in low or "clubsport" in low or "podium" in low:
+        return "FANATEC"
+    if "moza" in low:
+        return "MOZA RACING"
+    if "logitech" in low or "g29" in low or "g920" in low or "g923" in low or "g pro" in low:
+        return "LOGITECH"
+    if "thrustmaster" in low or "t300" in low or "t500" in low or "t818" in low or "ts-pc" in low or "t-gt" in low or "t248" in low or "t-lcm" in low:
+        return "THRUSTMASTER"
+    if "simucube" in low:
+        return "SIMUCUBE"
+    if "asetek" in low:
+        return "ASETEK"
+    if "vrs" in low:
+        return "VRS"
+    if "cammus" in low:
+        return "CAMMUS"
+    if "heusinkveld" in low:
+        return "HEUSINKVELD"
+    if "simjack" in low or "simsonn" in low:
+        return "SIMJACK"
+    if "pxn" in low:
+        return "PXN"
+    return "USB"
+
+
 class DirectInputFfbEngine:
     """
     Universal Win32 DirectInput 8 Constant-Force + Hardware Damper FFB Engine (240 Hz).
@@ -239,6 +317,7 @@ class DirectInputFfbEngine:
         self._damper_effect: Optional[ctypes.c_void_p] = None
         self._device_name: str = ""
         self._devices_found: List[str] = []
+        self._devices_detail: List[Dict[str, Any]] = []
         self._last_error: str = ""
         self._ready: bool = False
         self._last_cmd_time: float = 0.0
@@ -265,6 +344,7 @@ class DirectInputFfbEngine:
                 "available": self._ready,
                 "deviceName": self._device_name or None,
                 "devicesFound": list(self._devices_found),
+                "devicesDetail": list(self._devices_detail),
                 "hasHardwareDamper": self._damper_effect is not None,
                 "lastError": self._last_error or None,
                 "platform": sys.platform,
@@ -399,9 +479,24 @@ class DirectInputFfbEngine:
             self._di8 = di_ptr
 
             candidates: List[Tuple[int, GUID, str]] = []
+            # Enumerate ALL attached game controllers (wheelbases, USB rims, USB pedals, shifters, handbrakes!)
+            all_attached: List[Tuple[GUID, str]] = []
+            ffb_names = set()
             ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.POINTER(DIDEVICEINSTANCEW), ctypes.c_void_p)
 
-            def _enum_cb(lpddi, _pvref):
+            def _enum_all_cb(lpddi, _pvref):
+                inst = lpddi.contents
+                g = GUID(
+                    inst.guidInstance.Data1,
+                    inst.guidInstance.Data2,
+                    inst.guidInstance.Data3,
+                    (ctypes.c_ubyte * 8)(*list(inst.guidInstance.Data4)),
+                )
+                name = inst.tszProductName.strip() or inst.tszInstanceName.strip() or "USB Controller"
+                all_attached.append((g, name))
+                return DIENUM_CONTINUE
+
+            def _enum_ffb_cb(lpddi, _pvref):
                 inst = lpddi.contents
                 g = GUID(
                     inst.guidInstance.Data1,
@@ -410,17 +505,76 @@ class DirectInputFfbEngine:
                     (ctypes.c_ubyte * 8)(*list(inst.guidInstance.Data4)),
                 )
                 name = inst.tszProductName.strip() or inst.tszInstanceName.strip() or "DirectInput Wheel"
+                ffb_names.add(name)
                 candidates.append((_score_wheel_name(name), g, name))
                 return DIENUM_CONTINUE
 
-            cb = ENUM_CB(_enum_cb)
             enum_devices = _vtable_call(
                 self._di8, 4, ctypes.c_long, wintypes.DWORD, ENUM_CB, ctypes.c_void_p, wintypes.DWORD
             )
-            enum_devices(self._di8, DI8DEVCLASS_GAMECTRL, cb, None, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK)
+            enum_devices(self._di8, DI8DEVCLASS_GAMECTRL, ENUM_CB(_enum_all_cb), None, DIEDFL_ATTACHEDONLY)
+            enum_devices(
+                self._di8, DI8DEVCLASS_GAMECTRL, ENUM_CB(_enum_ffb_cb), None, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK
+            )
+
+            # Inspect each attached device's axes & buttons (detects integrated CAN pedals/rims AND standalone USB pedals/rims!)
+            create_device = _vtable_call(
+                self._di8, 3, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
+            )
+            detailed: List[Dict[str, Any]] = []
+            for g, name in all_attached:
+                has_ffb = name in ffb_names
+                axis_names: List[str] = []
+                axes_count = 0
+                buttons_count = 0
+                tmp_dev = ctypes.c_void_p()
+                try:
+                    if create_device(self._di8, ctypes.byref(g), ctypes.byref(tmp_dev), None) == DI_OK and tmp_dev.value:
+                        caps = DIDEVCAPS()
+                        caps.dwSize = ctypes.sizeof(DIDEVCAPS)
+                        get_caps = _vtable_call(tmp_dev, 3, ctypes.c_long, ctypes.POINTER(DIDEVCAPS))
+                        if get_caps(tmp_dev, ctypes.byref(caps)) == DI_OK:
+                            axes_count = int(caps.dwAxes)
+                            buttons_count = int(caps.dwButtons)
+                        ENUM_OBJ = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.POINTER(DIDEVICEOBJECTINSTANCEW), ctypes.c_void_p)
+                        def _obj_cb(lp, _p):
+                            o = lp.contents
+                            if o.dwType & 0x03:  # DIDFT_AXIS
+                                lbl = o.tszName.strip()
+                                if lbl:
+                                    axis_names.append(lbl)
+                            return DIENUM_CONTINUE
+                        enum_obj = _vtable_call(tmp_dev, 4, ctypes.c_long, ENUM_OBJ, ctypes.c_void_p, wintypes.DWORD)
+                        enum_obj(tmp_dev, ENUM_OBJ(_obj_cb), None, 0)
+                        rel = _vtable_call(tmp_dev, 2, wintypes.ULONG)
+                        rel(tmp_dev)
+                except Exception:
+                    pass
+                low_axes = " ".join(axis_names).lower()
+                has_integrated_pedals = any(k in low_axes for k in ("throttle", "brake", "gas", "clutch", "aceler"))
+                has_integrated_rim = (
+                    buttons_count >= 6
+                    or "wheel right" in low_axes
+                    or "wheel left" in low_axes
+                    or "paddle" in low_axes
+                )
+                detailed.append(
+                    {
+                        "name": name,
+                        "brand": _detect_brand_label(name),
+                        "role": _classify_di_role(name, has_ffb),
+                        "hasFfb": has_ffb,
+                        "axesCount": axes_count,
+                        "buttonsCount": buttons_count,
+                        "axisNames": axis_names,
+                        "hasIntegratedPedals": has_integrated_pedals,
+                        "hasIntegratedRim": has_integrated_rim,
+                    }
+                )
 
             with self._lock:
                 self._devices_found = [c[2] for c in candidates]
+                self._devices_detail = detailed
 
             if not candidates:
                 self._last_error = "No DirectInput Force Feedback wheelbase detected"
@@ -431,9 +585,6 @@ class DirectInputFfbEngine:
             _, chosen_guid, chosen_name = candidates[0]
 
             dev_ptr = ctypes.c_void_p()
-            create_device = _vtable_call(
-                self._di8, 3, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
-            )
             hr = create_device(self._di8, ctypes.byref(chosen_guid), ctypes.byref(dev_ptr), None)
             if hr != DI_OK or not dev_ptr.value:
                 self._last_error = f"CreateDevice({chosen_name}) hr={hr:#x}"
