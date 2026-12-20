@@ -1,10 +1,22 @@
 """
-BESTLAPS Universal Native DirectInput 8 Force Feedback Engine (v2)
+BESTLAPS Universal Native DirectInput 8 Force Feedback Engine (v3 — iRacing-Grade)
 Pure-Python Win32 ctypes COM (dinput8.dll) — zero external dependencies.
+
 Supports ALL Direct Drive, Belt & Gear wheelbases on Windows identically to iRacing:
-Simagic (Alpha/EVO/Mini/U/M10), Fanatec (CSL DD/ClubSport DD/DD1/DD2), Moza (R3-R21),
-Logitech (G29/G920/G923/G Pro DD), Thrustmaster (T300/T500/T-GT/TS-PC/T818),
-Simucube 2, Asetek, VRS, Cammus & any HID PID Force Feedback wheelbase.
+- Simagic (Alpha / Alpha EVO 9/12/18Nm / Alpha Mini / Alpha U / M10 — full SimPro Manager 3 compatible)
+- Fanatec (CSL DD / GT DD Pro / ClubSport DD / DD+ / Podium DD1 / DD2)
+- Moza Racing (R3 / R5 / R9 / R12 / R16 / R21)
+- Logitech (G29 / G920 / G923 / G Pro Racing DD)
+- Thrustmaster (T150 / TMX / T248 / T300 / T500 / TX / T-GT II / TS-PC / T818 DD)
+- Simucube 2 (Sport / Pro / Ultimate), Asetek, VRS DirectForce Pro, Cammus, PXN & any HID PID wheel.
+
+Key DirectInput 8 HID PID details implemented:
+1. Dedicated process-owned hidden HWND (CreateWindowExW) for DISCL_EXCLUSIVE | DISCL_BACKGROUND
+2. Explicit DIPROP_AUTOCENTER = OFF & DIPROP_FFGAIN = 10000
+3. Explicit SendForceFeedbackCommand(DISFFC_RESET) + SendForceFeedbackCommand(DISFFC_SETACTUATORSON)
+4. Non-zero Cartesian direction vector rglDirection[0] = 1 (required by Windows pid.dll / SimPro / Fanatec / Moza!)
+5. Dual hardware effects: GUID_ConstantForce (signed torque -10000..+10000 at 240 Hz) + GUID_Damper (hardware damping)
+6. Automatic 420ms safety watchdog so wheel torque always zeros immediately on pause/close.
 """
 
 from __future__ import annotations
@@ -28,7 +40,6 @@ if sys.platform == "win32":
     DIEDFL_ATTACHEDONLY = 0x00000001
     DIEDFL_FORCEFEEDBACK = 0x00000100
     DIENUM_CONTINUE = 1
-    DIENUM_STOP = 0
 
     DISCL_EXCLUSIVE = 0x00000001
     DISCL_BACKGROUND = 0x00000008
@@ -52,8 +63,14 @@ if sys.platform == "win32":
     DIEP_NORESTART = 0x80000000
 
     DIPROP_AUTOCENTER = 9
+    DIPROP_FFGAIN = 10
     DIPH_DEVICE = 0
     DIPROPAUTOCENTER_OFF = 0
+
+    DISFFC_RESET = 0x00000001
+    DISFFC_STOPALL = 0x00000002
+    DISFFC_SETACTUATORSON = 0x00000010
+
     INFINITE = 0xFFFFFFFF
     DIEB_NOTRIGGER = 0xFFFFFFFF
     DIJOFS_X = 0
@@ -77,6 +94,9 @@ if sys.platform == "win32":
     )
     GUID_ConstantForce = _make_guid(
         0x13541C20, 0x8E33, 0x11D0, bytes([0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35])
+    )
+    GUID_Damper = _make_guid(
+        0x13541C28, 0x8E33, 0x11D0, bytes([0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35])
     )
 
     class DIDEVICEINSTANCEW(ctypes.Structure):
@@ -127,6 +147,16 @@ if sys.platform == "win32":
     class DICONSTANTFORCE(ctypes.Structure):
         _fields_ = [("lMagnitude", wintypes.LONG)]
 
+    class DICONDITION(ctypes.Structure):
+        _fields_ = [
+            ("lOffset", wintypes.LONG),
+            ("lPositiveCoefficient", wintypes.LONG),
+            ("lNegativeCoefficient", wintypes.LONG),
+            ("dwPositiveSaturation", wintypes.DWORD),
+            ("dwNegativeSaturation", wintypes.DWORD),
+            ("lDeadBand", wintypes.LONG),
+        ]
+
     class DIEFFECT(ctypes.Structure):
         _fields_ = [
             ("dwSize", wintypes.DWORD),
@@ -155,6 +185,9 @@ WHEEL_PRIORITY_KEYWORDS = (
     "simagic",
     "alpha",
     "fanatec",
+    "csl",
+    "clubsport",
+    "podium",
     "moza",
     "simucube",
     "asetek",
@@ -164,11 +197,16 @@ WHEEL_PRIORITY_KEYWORDS = (
     "g29",
     "g920",
     "g923",
+    "g pro",
     "thrustmaster",
+    "t150",
+    "t248",
     "t300",
     "t500",
     "t818",
     "ts-pc",
+    "t-gt",
+    "pxn",
     "wheel",
     "racing",
     "direct drive",
@@ -183,15 +221,13 @@ def _score_wheel_name(name: str) -> int:
         if kw in low:
             score += 10
     if "pedal" in low or "shifter" in low or "handbrake" in low:
-        score -= 20
+        score -= 25
     return score
 
 
 class DirectInputFfbEngine:
     """
-    Universal Win32 DirectInput 8 Constant-Force FFB Engine (120 Hz + 420ms safety watchdog).
-    Creates its own hidden process HWND so DISCL_EXCLUSIVE | DISCL_BACKGROUND works reliably
-    across all Direct Drive, Belt & Gear wheelbases.
+    Universal Win32 DirectInput 8 Constant-Force + Hardware Damper FFB Engine (240 Hz).
     """
 
     def __init__(self) -> None:
@@ -200,12 +236,14 @@ class DirectInputFfbEngine:
         self._di8: Optional[ctypes.c_void_p] = None
         self._device: Optional[ctypes.c_void_p] = None
         self._effect: Optional[ctypes.c_void_p] = None
+        self._damper_effect: Optional[ctypes.c_void_p] = None
         self._device_name: str = ""
         self._devices_found: List[str] = []
         self._last_error: str = ""
         self._ready: bool = False
         self._last_cmd_time: float = 0.0
         self._target_torque: float = 0.0
+        self._damping_level: float = 0.12
         self._kerb_level: float = 0.0
         self._abs_level: float = 0.0
         self._impact_level: float = 0.0
@@ -227,6 +265,7 @@ class DirectInputFfbEngine:
                 "available": self._ready,
                 "deviceName": self._device_name or None,
                 "devicesFound": list(self._devices_found),
+                "hasHardwareDamper": self._damper_effect is not None,
                 "lastError": self._last_error or None,
                 "platform": sys.platform,
             }
@@ -238,6 +277,7 @@ class DirectInputFfbEngine:
         abs_pulse: float = 0.0,
         impact: float = 0.0,
         min_force: float = 0.0,
+        damping: float = 0.12,
         invert: bool = False,
     ) -> None:
         t = max(-1.0, min(1.0, float(torque)))
@@ -248,6 +288,7 @@ class DirectInputFfbEngine:
             t = -t
         with self._lock:
             self._target_torque = t
+            self._damping_level = max(0.0, min(1.0, float(damping)))
             self._kerb_level = max(0.0, min(1.0, float(kerb)))
             self._abs_level = max(0.0, min(1.0, float(abs_pulse)))
             if impact > self._impact_level:
@@ -257,9 +298,9 @@ class DirectInputFfbEngine:
 
     def trigger_test_pulse(self, strength: float = 0.65, invert: bool = False) -> bool:
         with self._lock:
-            self._test_strength = max(0.20, min(0.85, float(strength) * 0.55))
+            self._test_strength = max(0.22, min(0.75, float(strength) * 0.45))
             self._test_invert = bool(invert)
-            self._test_until = time.perf_counter() + 0.72
+            self._test_until = time.perf_counter() + 0.80
             self._last_cmd_time = time.perf_counter()
             return self._ready
 
@@ -276,7 +317,7 @@ class DirectInputFfbEngine:
         self.stop_torque()
 
     # -------------------------------------------------------------------------
-    # Internal Win32 DirectInput8 COM Setup & 120 Hz Output Loop
+    # Internal Win32 DirectInput8 COM Setup & 240 Hz Output Loop
     # -------------------------------------------------------------------------
     def _ensure_own_hwnd(self) -> Optional[int]:
         if self._hwnd:
@@ -284,6 +325,7 @@ class DirectInputFfbEngine:
         try:
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
+            kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
             user32.CreateWindowExW.restype = wintypes.HWND
             user32.CreateWindowExW.argtypes = [
                 wintypes.DWORD,
@@ -300,7 +342,6 @@ class DirectInputFfbEngine:
                 wintypes.LPVOID,
             ]
             hinst = kernel32.GetModuleHandleW(None)
-            # Hidden message/static window owned by this process -> satisfies DISCL_EXCLUSIVE!
             hwnd = user32.CreateWindowExW(
                 0, "STATIC", "BestlapsFfbHost", 0, 0, 0, 1, 1, None, None, hinst, None
             )
@@ -310,6 +351,18 @@ class DirectInputFfbEngine:
         except Exception as exc:
             self._last_error = f"CreateWindowExW failed: {exc}"
         return None
+
+    def _set_device_dword_prop(self, prop_id: int, value: int) -> int:
+        if not self._device:
+            return -1
+        prop = DIPROPDWORD()
+        prop.diph.dwSize = ctypes.sizeof(DIPROPDWORD)
+        prop.diph.dwHeaderSize = ctypes.sizeof(DIPROPHEADER)
+        prop.diph.dwObj = 0
+        prop.diph.dwHow = DIPH_DEVICE
+        prop.dwData = int(value)
+        set_prop = _vtable_call(self._device, 6, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
+        return int(set_prop(self._device, ctypes.c_void_p(prop_id), ctypes.byref(prop)))
 
     def _init_directinput(self) -> bool:
         if sys.platform != "win32":
@@ -374,7 +427,6 @@ class DirectInputFfbEngine:
                 self._release_com()
                 return False
 
-            # Pick highest-priority wheelbase (Simagic/Fanatec/Moza/Logitech/Thrustmaster/Simucube/etc.)
             candidates.sort(key=lambda item: item[0], reverse=True)
             _, chosen_guid, chosen_name = candidates[0]
 
@@ -389,7 +441,7 @@ class DirectInputFfbEngine:
                 return False
             self._device = dev_ptr
 
-            # Build minimal universal 1-axis (X steering) DIDATAFORMAT in memory (zero DLL symbol dependency!)
+            # Universal 1-axis X steering DIDATAFORMAT (works across ALL DirectInput wheel drivers!)
             x_guid = GUID_XAxis
             obj_fmt = (DIOBJECTDATAFORMAT * 1)()
             obj_fmt[0].pguid = ctypes.pointer(x_guid)
@@ -420,25 +472,22 @@ class DirectInputFfbEngine:
                 self._release_com()
                 return False
 
-            # Disable built-in centering spring so true SAT physics controls the wheel
-            prop = DIPROPDWORD()
-            prop.diph.dwSize = ctypes.sizeof(DIPROPDWORD)
-            prop.diph.dwHeaderSize = ctypes.sizeof(DIPROPHEADER)
-            prop.diph.dwObj = 0
-            prop.diph.dwHow = DIPH_DEVICE
-            prop.dwData = DIPROPAUTOCENTER_OFF
-            set_prop = _vtable_call(self._device, 6, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
-            set_prop(self._device, ctypes.c_void_p(DIPROP_AUTOCENTER), ctypes.byref(prop))
+            # Disable artificial centering spring & set full 100% FF gain (SimPro/Fanatec/Moza/Logitech scale on top!)
+            self._set_device_dword_prop(DIPROP_AUTOCENTER, DIPROPAUTOCENTER_OFF)
+            self._set_device_dword_prop(DIPROP_FFGAIN, 10000)
 
             # Acquire() -> vtable 7
             acquire = _vtable_call(self._device, 7, ctypes.c_long)
-            hr_acq = acquire(self._device)
-            if hr_acq not in (DI_OK, S_FALSE):
-                self._last_error = f"Acquire hr={hr_acq:#x}"
+            acquire(self._device)
 
-            # CreateEffect(GUID_ConstantForce, &eff, &eff_ptr, NULL) -> vtable 18
+            # SendForceFeedbackCommand (vtable 22): RESET then SETACTUATORSON (essential for HID PID DD bases!)
+            send_ff = _vtable_call(self._device, 22, ctypes.c_long, wintypes.DWORD)
+            send_ff(self._device, DISFFC_RESET)
+            send_ff(self._device, DISFFC_SETACTUATORSON)
+
+            # 1) Create Primary Constant Force Effect (with rglDirection[0] = 1 -> NON-ZERO Cartesian vector!)
             axes = (wintypes.DWORD * 1)(DIJOFS_X)
-            dirs = (wintypes.LONG * 1)(0)
+            dirs = (wintypes.LONG * 1)(1)
             cf = DICONSTANTFORCE(0)
             eff = DIEFFECT()
             eff.dwSize = ctypes.sizeof(DIEFFECT)
@@ -456,7 +505,6 @@ class DirectInputFfbEngine:
             eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cf), ctypes.c_void_p)
             eff.dwStartDelay = 0
 
-            eff_ptr = ctypes.c_void_p()
             create_eff = _vtable_call(
                 self._device,
                 18,
@@ -466,6 +514,7 @@ class DirectInputFfbEngine:
                 ctypes.POINTER(ctypes.c_void_p),
                 ctypes.c_void_p,
             )
+            eff_ptr = ctypes.c_void_p()
             hr = create_eff(
                 self._device, ctypes.byref(GUID_ConstantForce), ctypes.byref(eff), ctypes.byref(eff_ptr), None
             )
@@ -475,9 +524,39 @@ class DirectInputFfbEngine:
                 return False
             self._effect = eff_ptr
 
-            # IDirectInputEffect::Start(1, 0) -> vtable index 7
+            # IDirectInputEffect::Start(1, 0) -> vtable 7
             start_eff = _vtable_call(self._effect, 7, ctypes.c_long, wintypes.DWORD, wintypes.DWORD)
             start_eff(self._effect, 1, 0)
+
+            # 2) Create Optional Hardware Damper Effect (GUID_Damper) for natural DD steering weight & zero oscillation
+            try:
+                cond = DICONDITION(0, 1200, 1200, 10000, 10000, 0)
+                damp_eff = DIEFFECT()
+                damp_eff.dwSize = ctypes.sizeof(DIEFFECT)
+                damp_eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+                damp_eff.dwDuration = INFINITE
+                damp_eff.dwSamplePeriod = 0
+                damp_eff.dwGain = 10000
+                damp_eff.dwTriggerButton = DIEB_NOTRIGGER
+                damp_eff.dwTriggerRepeatInterval = 0
+                damp_eff.cAxes = 1
+                damp_eff.rgdwAxes = axes
+                damp_eff.rglDirection = dirs
+                damp_eff.lpEnvelope = None
+                damp_eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
+                damp_eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
+                damp_eff.dwStartDelay = 0
+
+                damp_ptr = ctypes.c_void_p()
+                hr_d = create_eff(
+                    self._device, ctypes.byref(GUID_Damper), ctypes.byref(damp_eff), ctypes.byref(damp_ptr), None
+                )
+                if hr_d == DI_OK and damp_ptr.value:
+                    self._damper_effect = damp_ptr
+                    start_damp = _vtable_call(self._damper_effect, 7, ctypes.c_long, wintypes.DWORD, wintypes.DWORD)
+                    start_damp(self._damper_effect, 1, 0)
+            except Exception:
+                self._damper_effect = None
 
             with self._lock:
                 self._device_name = chosen_name
@@ -494,26 +573,59 @@ class DirectInputFfbEngine:
             return False
         try:
             mag = max(-10000, min(10000, int(mag_int)))
+            axes = (wintypes.DWORD * 1)(DIJOFS_X)
+            dirs = (wintypes.LONG * 1)(1)
             cf = DICONSTANTFORCE(mag)
             eff = DIEFFECT()
             eff.dwSize = ctypes.sizeof(DIEFFECT)
+            eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+            eff.cAxes = 1
+            eff.rgdwAxes = axes
+            eff.rglDirection = dirs
             eff.cbTypeSpecificParams = ctypes.sizeof(DICONSTANTFORCE)
             eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cf), ctypes.c_void_p)
             set_params = _vtable_call(self._effect, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
-            hr = set_params(self._effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART)
+            hr = set_params(
+                self._effect,
+                ctypes.byref(eff),
+                DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART,
+            )
             if hr in (DIERR_INPUTLOST, DIERR_NOTACQUIRED):
                 acquire = _vtable_call(self._device, 7, ctypes.c_long)
                 acquire(self._device)
-                set_params(self._effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_START)
+                send_ff = _vtable_call(self._device, 22, ctypes.c_long, wintypes.DWORD)
+                send_ff(self._device, DISFFC_SETACTUATORSON)
+                set_params(self._effect, ctypes.byref(eff), DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_START)
             return True
         except Exception:
             return False
+
+    def _apply_damper(self, damping01: float) -> None:
+        if not self._damper_effect:
+            return
+        try:
+            coeff = max(0, min(10000, int(damping01 * 5500.0)))
+            axes = (wintypes.DWORD * 1)(DIJOFS_X)
+            dirs = (wintypes.LONG * 1)(1)
+            cond = DICONDITION(0, coeff, coeff, 10000, 10000, 0)
+            eff = DIEFFECT()
+            eff.dwSize = ctypes.sizeof(DIEFFECT)
+            eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+            eff.cAxes = 1
+            eff.rgdwAxes = axes
+            eff.rglDirection = dirs
+            eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
+            eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
+            set_params = _vtable_call(self._damper_effect, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
+            set_params(self._damper_effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART)
+        except Exception:
+            pass
 
     def _release_com(self) -> None:
         with self._lock:
             self._ready = False
             self._device_name = ""
-        for ptr_name in ("_effect", "_device", "_di8"):
+        for ptr_name in ("_damper_effect", "_effect", "_device", "_di8"):
             ptr = getattr(self, ptr_name, None)
             if ptr:
                 try:
@@ -524,46 +636,69 @@ class DirectInputFfbEngine:
                 setattr(self, ptr_name, None)
 
     def _run_loop(self) -> None:
+        # Initialize COM on this dedicated FFB thread (required by dinput8.dll / pid.dll HID FFB!)
+        co_inited = False
+        try:
+            ole32 = ctypes.windll.ole32
+            hr_co = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            co_inited = hr_co in (0, 1)
+        except Exception:
+            pass
+
         self._init_directinput()
         self._last_scan_time = time.perf_counter()
         last_sent_mag = 999999
+        last_sent_damp = -1.0
 
         while not self._stop_evt.is_set():
             now = time.perf_counter()
             if not self._ready:
-                if now - self._last_scan_time > 3.5:
+                if now - self._last_scan_time > 3.0:
                     self._last_scan_time = now
                     self._init_directinput()
                 time.sleep(0.25)
                 continue
 
             with self._lock:
+                damp = self._damping_level
                 if now < self._test_until:
                     rem = self._test_until - now
-                    phase = 1.0 - (rem / 0.72)
+                    phase = 1.0 - (rem / 0.80)
+                    # Smooth 1-cycle left -> right -> center test wave
                     wave = math.sin(phase * math.pi * 2.0)
                     torque = wave * self._test_strength * (-1.0 if self._test_invert else 1.0)
                 elif now - self._last_cmd_time > 0.42:
                     torque = 0.0
+                    damp = 0.0
                     self._kerb_level = 0.0
                     self._abs_level = 0.0
                     self._impact_level = 0.0
                 else:
                     torque = self._target_torque
                     if self._kerb_level > 0.02:
-                        torque += math.sin(now * 2.0 * math.pi * 28.0) * self._kerb_level * 0.18
+                        torque += math.sin(now * 2.0 * math.pi * 32.0) * self._kerb_level * 0.22
                     if self._abs_level > 0.02:
-                        torque += math.sin(now * 2.0 * math.pi * 16.0) * self._abs_level * 0.14
+                        torque += math.sin(now * 2.0 * math.pi * 18.0) * self._abs_level * 0.16
                     if self._impact_level > 0.02:
-                        torque += self._impact_sign * self._impact_level * 0.55
-                        self._impact_level = max(0.0, self._impact_level - 0.06)
+                        torque += self._impact_sign * self._impact_level * 0.65
+                        self._impact_level = max(0.0, self._impact_level - 0.04)
 
             mag = max(-10000, min(10000, int(torque * 10000.0)))
-            if abs(mag - last_sent_mag) >= 12 or (mag == 0 and last_sent_mag != 0):
+            if abs(mag - last_sent_mag) >= 8 or (mag == 0 and last_sent_mag != 0):
                 self._apply_magnitude(mag)
                 last_sent_mag = mag
 
-            time.sleep(0.008)  # 120 Hz FFB update loop
+            if abs(damp - last_sent_damp) >= 0.03:
+                self._apply_damper(damp)
+                last_sent_damp = damp
+
+            time.sleep(0.004)  # ~240 Hz FFB update loop
 
         self._apply_magnitude(0)
+        self._apply_damper(0.0)
         self._release_com()
+        if co_inited:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass

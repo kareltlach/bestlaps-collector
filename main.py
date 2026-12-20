@@ -248,6 +248,7 @@ async def ws_handler(websocket: Any) -> None:
                             abs_pulse=float(cmd.get("abs", 0.0)),
                             impact=float(cmd.get("impact", 0.0)),
                             min_force=float(cmd.get("minForce", 0.0)),
+                            damping=float(cmd.get("damping", 0.12)),
                             invert=bool(cmd.get("invert", False)),
                         )
                     continue
