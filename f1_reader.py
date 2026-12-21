@@ -105,11 +105,23 @@ class F1UDPReader:
                 pass
             self._sock = None
 
+    def clear_buffer(self) -> None:
+        self._last_packet_time = 0.0
+        if self._sock is not None:
+            try:
+                while True:
+                    self._sock.recvfrom(4096)
+            except Exception:
+                pass
+
     def _process_packet(self, data: bytes) -> None:
         if len(data) < 29:
             return
         pkt_fmt = struct.unpack_from("<H", data, 0)[0]
         if pkt_fmt not in (2023, 2024, 2025, 2026):
+            return
+        # Ignore loopback packets emitted by BESTLAPS Sim 3D's own SimHub F1 24 UDP bridge!
+        if struct.unpack_from("<Q", data, 7)[0] == 0x424553544C415053:
             return
         self._f1_year = pkt_fmt
         pkt_id = data[6]

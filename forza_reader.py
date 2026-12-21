@@ -82,6 +82,16 @@ class ForzaUDPReader:
                 pass
             self._sock = None
 
+    def clear_buffer(self) -> None:
+        self._last_pkt = None
+        self._last_packet_time = 0.0
+        if self._sock is not None:
+            try:
+                while True:
+                    self._sock.recvfrom(2048)
+            except Exception:
+                pass
+
     def read(self):
         if not self._ensure_socket():
             return None
@@ -92,6 +102,9 @@ class ForzaUDPReader:
             while True:
                 data, _ = self._sock.recvfrom(2048)
                 if len(data) >= 232:
+                    # Never hijack loopback packets emitted by BESTLAPS Sim 3D's own SimHub UDP bridge!
+                    if struct.unpack_from("<i", data, 212)[0] in (999, 999001):
+                        continue
                     latest = data
                     self._last_packet_time = now
         except BlockingIOError:

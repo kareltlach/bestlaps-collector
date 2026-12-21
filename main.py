@@ -285,10 +285,50 @@ async def ws_handler(websocket: Any) -> None:
                         SIM3D_DASH_BRIDGE.stop()
                     continue
                 if cmd.get("type") == "sim3d_telemetry":
-                    # Publish to AC Shared Memory for SimPro Manager 3 / Magic Dash 4 / SimHub whenever no OTHER real sim is active
+                    # Publish to AC Shared Memory + Forza Dash UDP for SimHub / SimPro Manager 3 / Magic Dash 4 whenever no OTHER real sim is active
                     other_real_sim = ACC_CONNECTED and ACTIVE_GAME not in ("", "BESTLAPS Sim 3D")
                     if SIM3D_DASH_BRIDGE is not None and not other_real_sim:
                         SIM3D_DASH_BRIDGE.publish(cmd)
+                    continue
+                if cmd.get("type") == "sim3d_dash_config":
+                    if SIM3D_DASH_BRIDGE is not None:
+                        SIM3D_DASH_BRIDGE.configure(
+                            mode=cmd.get("mode"),
+                            udp_enabled=cmd.get("udpEnabled"),
+                            udp_host=cmd.get("udpHost"),
+                            udp_port=cmd.get("udpPort"),
+                            udp_protocol=cmd.get("udpProtocol"),
+                        )
+                        await websocket.send(json.dumps({"type": "sim3d_dash_status", **SIM3D_DASH_BRIDGE.get_status(refresh_procs=True)}))
+                    continue
+                if cmd.get("type") == "sim3d_dash_status_req":
+                    st_dash = SIM3D_DASH_BRIDGE.get_status(refresh_procs=True) if SIM3D_DASH_BRIDGE is not None else {"mode": "off", "active": False}
+                    await websocket.send(json.dumps({"type": "sim3d_dash_status", **st_dash}))
+                    continue
+                if cmd.get("type") == "sim3d_dash_test_stop":
+                    if SIM3D_DASH_BRIDGE is not None:
+                        SIM3D_DASH_BRIDGE.stop_test_sweep()
+                        st_dash = SIM3D_DASH_BRIDGE.get_status(refresh_procs=True)
+                    else:
+                        st_dash = {"mode": "off", "active": False, "testActive": False}
+                    await websocket.send(json.dumps({"type": "sim3d_dash_status", **st_dash}))
+                    continue
+                if cmd.get("type") == "sim3d_dash_test":
+                    ok_dash = False
+                    if SIM3D_DASH_BRIDGE is not None:
+                        if cmd.get("mode"):
+                            SIM3D_DASH_BRIDGE.configure(
+                                mode=cmd.get("mode"),
+                                udp_enabled=cmd.get("udpEnabled"),
+                                udp_host=cmd.get("udpHost"),
+                                udp_port=cmd.get("udpPort"),
+                                udp_protocol=cmd.get("udpProtocol"),
+                            )
+                        ok_dash = SIM3D_DASH_BRIDGE.run_test_sweep(float(cmd.get("durationSec", 4.0)))
+                        st_dash = SIM3D_DASH_BRIDGE.get_status(refresh_procs=True)
+                    else:
+                        st_dash = {"mode": "off", "active": False}
+                    await websocket.send(json.dumps({"type": "sim3d_dash_status", "tested": ok_dash, **st_dash}))
                     continue
                 if cmd.get("type") == "sim3d_ffb_status_req":
                     st = DIRECTINPUT_FFB.get_status() if DIRECTINPUT_FFB is not None else {"available": False, "deviceName": None}
@@ -614,18 +654,46 @@ async def telemetry_loop() -> None:
             await broadcast(
                 {"type": "status", "connected": ACC_CONNECTED, "inTrack": ACC_IN_TRACK, "recording": RECORDING_ENABLED}
             )
-        # If Simulador 3D BESTLAPS is actively driving, identify it cleanly as "BESTLAPS Sim 3D"
-        # and do NOT read our own AC Shared Memory bridge as ACC!
+        # If Simulador 3D BESTLAPS is actively driving, identify it cleanly as "BESTLAPS Sim 3D",
+        # stream its FULL live telemetry to the Platform Live Pit Wall & 60Hz Overlays,
+        # and do NOT read our own AC Shared Memory / Forza UDP bridge as ACC or Forza!
         if SIM3D_DASH_BRIDGE is not None and SIM3D_DASH_BRIDGE.is_active():
-            was_connected = ACC_CONNECTED and ACTIVE_GAME == "BESTLAPS Sim 3D"
+            was_sim3d = ACC_CONNECTED and ACTIVE_GAME == "BESTLAPS Sim 3D"
             ACC_CONNECTED = True
             ACC_IN_TRACK = True
             ACTIVE_GAME = "BESTLAPS Sim 3D"
-            if not was_connected:
+            was_connected = True
+            # Keep Forza & F1 UDP buffers drained so loopback packets can never linger after Sim 3D ends
+            for _attr in ("forza", "_forza", "f1", "_f1"):
+                _rdr = getattr(reader, _attr, None)
+                if _rdr is not None and hasattr(_rdr, "clear_buffer"):
+                    _rdr.clear_buffer()
+            if not was_sim3d:
                 await broadcast(
                     {"type": "status", "connected": True, "inTrack": True, "recording": RECORDING_ENABLED, "game": "BESTLAPS Sim 3D"}
                 )
-            await asyncio.sleep(0.05)
+            now_perf = time.perf_counter()
+            if CLIENTS and not _BROADCAST_BUSY and (now_perf - last_broadcast_ts >= 0.033):
+                live_sim3d = SIM3D_DASH_BRIDGE.get_live_payload()
+                if live_sim3d is not None:
+                    last_broadcast_ts = now_perf
+                    if overlay_normalizer is not None:
+                        try:
+                            overlay_normalizer.normalize(live_sim3d, now_ts=now_perf)
+                        except Exception:
+                            pass
+                    asyncio.create_task(
+                        _broadcast_live_nonblocking(
+                            {
+                                "type": "live",
+                                "connected": True,
+                                "inTrack": True,
+                                "recording": RECORDING_ENABLED,
+                                "data": live_sim3d,
+                            }
+                        )
+                    )
+            await asyncio.sleep(0.02)
             continue
 
         try:
