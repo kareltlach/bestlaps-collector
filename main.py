@@ -107,7 +107,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.22.0"
+COLLECTOR_VERSION = "2.23.0"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz ultra-light recording (0% GPU, <0.4% CPU) + 360Hz _ST channels on iRacing
 RUNNING = True
@@ -1984,9 +1984,16 @@ def run_gui() -> None:
             if dl_url.startswith("/"):
                 dl_url = f"https://bestlaps.pro{dl_url}"
             notes = str(data.get("notes") or "Melhorias de desempenho e compatibilidade.").strip()
-            remote_sha = str(data.get("sha256") or "").strip()
+            remote_sha = str(data.get("sha256") or "").strip().lower()
             remote_size = int(data.get("sizeBytes") or 0)
-            if remote_ver and _parse_semver(remote_ver) > _parse_semver(COLLECTOR_VERSION):
+            same_binary = False
+            if remote_sha and getattr(sys, "frozen", False):
+                try:
+                    from auto_updater import compute_sha256
+                    same_binary = compute_sha256(sys.executable).lower() == remote_sha
+                except Exception:
+                    same_binary = False
+            if remote_ver and not same_binary and _parse_semver(remote_ver) > _parse_semver(COLLECTOR_VERSION):
                 update_info["version"] = remote_ver
                 update_info["url"] = dl_url
                 update_info["notes"] = notes
