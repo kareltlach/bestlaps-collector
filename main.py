@@ -276,6 +276,10 @@ async def ws_handler(websocket: Any) -> None:
                 if cmd.get("type") == "sim3d_ffb_stop":
                     if DIRECTINPUT_FFB is not None:
                         DIRECTINPUT_FFB.stop_torque()
+                    continue
+                if cmd.get("type") == "sim3d_session_end":
+                    if DIRECTINPUT_FFB is not None:
+                        DIRECTINPUT_FFB.stop_torque()
                     if SIM3D_DASH_BRIDGE is not None:
                         SIM3D_DASH_BRIDGE.stop()
                     continue

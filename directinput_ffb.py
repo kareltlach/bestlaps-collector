@@ -880,6 +880,7 @@ class DirectInputFfbEngine:
         last_sent_damp = -1.0
         last_sent_fric = -1.0
         last_sent_spring = -1.0
+        last_nonzero_ts = 0.0
 
         while not self._stop_evt.is_set():
             now = time.perf_counter()
@@ -946,6 +947,18 @@ class DirectInputFfbEngine:
                 self._last_output_torque = torque
 
             mag = max(-10000, min(10000, int(torque * 10000.0)))
+            if mag != 0 and (now - last_nonzero_ts > 1.5):
+                # Re-arm HID PID actuators after any idle gap or SimPro Manager 3 preset reload
+                if self._device:
+                    try:
+                        _vtable_call(self._device, 7, ctypes.c_long)(self._device)
+                        _vtable_call(self._device, 22, ctypes.c_long, wintypes.DWORD)(
+                            self._device, DISFFC_SETACTUATORSON
+                        )
+                    except Exception:
+                        pass
+            if mag != 0:
+                last_nonzero_ts = now
             if abs(mag - last_sent_mag) >= 8 or (mag == 0 and last_sent_mag != 0):
                 self._apply_magnitude(mag)
                 last_sent_mag = mag
