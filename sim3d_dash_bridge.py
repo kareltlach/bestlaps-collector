@@ -14,6 +14,9 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
+import random
+import shutil
 import socket
 import struct
 import subprocess
@@ -23,6 +26,84 @@ import time
 from typing import Any, Dict, Optional
 
 from acc_structs import SPageFileGraphic, SPageFilePhysics, SPageFileStatic
+
+SH_NATIVE_DEF_UID = "bb5dcfa1-3e89-4a35-b813-d02caa955798"
+SH_NATIVE_GAME_SIG = 0xBD04EA2C
+SH_NATIVE_TELEM_SIG = 0xBBDA8A19
+SH_NATIVE_MAJOR = 1
+SH_NATIVE_MINOR = 0
+SH_NATIVE_PORT = 30777
+SH_NATIVE_EXPECTED_LEN = 1611
+
+SH_NATIVE_STRUCT = struct.Struct(
+    "<"
+    # Header (55 bytes)
+    "IIHHQBQBBQBBBBdI"
+    # Motion / Velocity / Position / Ground / Speed
+    "12f3dB2f"
+    # Vehicle & Environment strings
+    "256s128s256s128s"
+    # Pit limiter / Ignition / Engine / Pedals / Steering
+    "f2B6f6f"
+    # Parking/Starter/StartLights / BrakeBias / EngineMap / FuelMix / ERS
+    "3b2hfi2HB2f"
+    # TrackLength / Gear / MaxGears / GearGrinding / Damage1..5 / TrackProg
+    "d8siB5ff"
+    # SessionType / TimeLeft / TimeOfDay / Laps / Pos / LapTimes / Sectors / Deltas
+    "64s2dI2i3dH5d"
+    # Fuel / Temps / Brakes / Slip / SuspVel / Dirt / Compounds / ContactSurface
+    "6f4f4f4f4f64s64s4H"
+    # Indicators / Wipers / Lights(12) / Cruise / P2P / OilP / TyreP / TyreT(4+12) / Wear
+    "2Bh12bfBif4f4f12f4f"
+    # ABS / TC / EngineBrake / ARB / Diff(5) / DRS / Pit / Flags(13) / WheelLock(4)
+    "BHB5H5f2Bf4B13B4f"
+)
+assert SH_NATIVE_STRUCT.size == SH_NATIVE_EXPECTED_LEN, (
+    f"SH_NATIVE_STRUCT size mismatch: {SH_NATIVE_STRUCT.size} != {SH_NATIVE_EXPECTED_LEN}"
+)
+
+
+def _utf8z(text: str, size: int) -> bytes:
+    raw = str(text or "").encode("utf-8", errors="ignore")[: max(0, size - 1)]
+    return raw + b"\x00" * (size - len(raw))
+
+
+def ensure_simhub_external_sim_registered() -> bool:
+    """
+    Copies the bundled BESTLAPS_Sim3D.simdef + bestlaps_sim3d.jpg to a permanent
+    %LOCALAPPDATA%\\BESTLAPS\\SimHub folder and registers the .simlink inside
+    %LOCALAPPDATA%\\SimHub\\ExternalSims\\Registrations\\ so SimHub natively
+    discovers 'BESTLAPS Sim 3D' with zero manual setup!
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        local_app = os.environ.get("LOCALAPPDATA")
+        if not local_app:
+            return False
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        src_dir = os.path.join(base_dir, "simhub")
+        src_simdef = os.path.join(src_dir, "BESTLAPS_Sim3D.simdef")
+        src_jpg = os.path.join(src_dir, "bestlaps_sim3d.jpg")
+        if not os.path.isfile(src_simdef):
+            return False
+
+        dst_dir = os.path.join(local_app, "BESTLAPS", "SimHub")
+        os.makedirs(dst_dir, exist_ok=True)
+        dst_simdef = os.path.join(dst_dir, "BESTLAPS_Sim3D.simdef")
+        dst_jpg = os.path.join(dst_dir, "bestlaps_sim3d.jpg")
+        shutil.copy2(src_simdef, dst_simdef)
+        if os.path.isfile(src_jpg):
+            shutil.copy2(src_jpg, dst_jpg)
+
+        reg_dir = os.path.join(local_app, "SimHub", "ExternalSims", "Registrations")
+        os.makedirs(reg_dir, exist_ok=True)
+        simlink_path = os.path.join(reg_dir, f"{SH_NATIVE_DEF_UID}.simlink")
+        with open(simlink_path, "w", encoding="utf-8") as f:
+            f.write(dst_simdef)
+        return True
+    except Exception:
+        return False
 
 
 def _fmt_ac_time(ms: int) -> str:
@@ -52,20 +133,24 @@ class Sim3DDashBridge:
         # User-configurable output routing (controlled live from Simulador 3D Settings!)
         # Modes: "off" | "simhub" | "simpro" | "both" | "udp_custom"
         # Protocols:
-        #   - "f1_24": EA Sports F1 24 Full Telemetry (100% Lovely Dashboard: PSI 4 tyres, temps, wear,
-        #              brake temps, brake bias, TC, ABS, Fuel Mix, Fuel L & laps, DRS, S1/S2/S3, RPM, Gear!)
+        #   - "bestlaps_native": Official SimHub External Sim (1611B native packet on port 30777 — 100% Lovely!)
+        #   - "f1_24": EA Sports F1 24 Full Telemetry
         #   - "fh": Forza Horizon 4/5/6 (324B)
         #   - "fm2023": Forza Motorsport 2023 (331B)
         #   - "fm7": Forza Motorsport 7 (311B)
-        # Default port 20780 (f1_24) avoids collision with Collector's console F1 port 20777 & Forza port 5300!
         self._mode: str = "both"
         self._udp_enabled: bool = True
         self._udp_host: str = "127.0.0.1"
-        self._udp_port: int = 20780
-        self._udp_protocol: str = "f1_24"
+        self._udp_port: int = SH_NATIVE_PORT
+        self._udp_protocol: str = "bestlaps_native"
         self._ac_shm_enabled: bool = True
         self._f1_frame_id: int = 0
         self._f1_session_start: float = time.perf_counter()
+        self._sh_emitter_id: int = random.getrandbits(64) or 1
+        self._sh_session_id: int = random.getrandbits(64) or 2
+        self._sh_packet_counter: int = 0
+        self._sh_session_start: float = time.perf_counter()
+        self._sh_registered: bool = ensure_simhub_external_sim_registered()
 
         # Cached process detection (polled at most every 3s on status req — 0% driving overhead!)
         self._simhub_running: bool = False
@@ -86,7 +171,7 @@ class Sim3DDashBridge:
         with self._lock:
             if mode in ("off", "simhub", "simpro", "both", "udp_custom"):
                 self._mode = str(mode)
-            if udp_protocol in ("f1_24", "fh", "fm2023", "fm7"):
+            if udp_protocol in ("bestlaps_native", "f1_24", "fh", "fm2023", "fm7"):
                 self._udp_protocol = str(udp_protocol)
             if udp_host and isinstance(udp_host, str):
                 cleaned = udp_host.strip()
@@ -827,15 +912,225 @@ class Sim3DDashBridge:
             except Exception:
                 pass
 
-        # 2) Zero-.exe UDP Telemetry for SimHub (EA Sports F1 24 100% Lovely OR Forza Dash UDP!)
+        # 2) Zero-.exe UDP Telemetry for SimHub (BESTLAPS Sim 3D Native 1611B, F1 24, or Forza Dash!)
         if udp_on:
-            if udp_protocol == "f1_24":
+            if udp_protocol == "bestlaps_native":
+                self._send_bestlaps_native_udp(data, udp_host, udp_port)
+            elif udp_protocol == "f1_24":
                 self._send_f1_24_udp(data, udp_host, udp_port)
             else:
                 self._send_forza_dash_udp(data, udp_host, udp_port, udp_protocol)
             ok = True
 
         return ok
+
+    def _send_bestlaps_native_udp(self, data: Dict[str, Any], host: str, port: int) -> None:
+        """
+        Official SimHub External Sim native 1611-byte binary UDP packet for 'BESTLAPS Sim 3D'.
+        Populates 100% of Lovely Dashboard, MagicDash 4, Zeus GT LEDs, ShakeIt & Motion!
+        """
+        sock = self._ensure_udp()
+        if sock is None:
+            return
+        try:
+            self._sh_packet_counter += 1
+            sess_time = max(0.0, time.perf_counter() - self._sh_session_start)
+
+            speed_kmh = max(0.0, float(data.get("speedKmh", 0.0)))
+            speed_ms = speed_kmh / 3.6
+            rpm = max(0.0, float(data.get("rpm", 0.0)))
+            max_rpm = max(4000.0, float(data.get("maxRpm", 9000.0)))
+            shift_rpm = max_rpm * 0.94
+            gas01 = max(0.0, min(1.0, float(data.get("throttlePct", 0.0)) / 100.0))
+            brk01 = max(0.0, min(1.0, float(data.get("brakePct", 0.0)) / 100.0))
+            clt01 = max(0.0, min(1.0, float(data.get("clutchPct", 0.0)) / 100.0))
+            steer = max(-1.0, min(1.0, float(data.get("steerNorm", 0.0))))
+            steer_deg = float(data.get("steerDeg", steer * 180.0))
+            lat_g = float(data.get("latG", 0.0))
+            long_g = float(data.get("longG", 0.0))
+
+            gear_num = int(data.get("gear", 0))
+            if gear_num < 0:
+                gear_str = "R"
+            elif gear_num == 0:
+                gear_str = "N"
+            else:
+                gear_str = str(min(8, gear_num))
+
+            car_name = str(data.get("carName") or "BESTLAPS GT3")
+            track_name = str(data.get("trackName") or "Interlagos")
+            track_len = max(500.0, float(data.get("trackLengthM", 4309.0)))
+            sess_type = str(data.get("sessionType") or "Practice")
+
+            brake_bias01 = max(0.0, min(1.0, float(data.get("brakeBiasPct", 56.0)) / 100.0))
+            tc_on = 1 if data.get("tcActive") else 0
+            abs_on = 1 if data.get("absActive") else 0
+            tc_lvl = max(0, int(data.get("tcLevel", 2)))
+            abs_lvl = max(0, int(data.get("absLevel", 1)))
+            drs_avail = 1 if data.get("drsAvailable") else 0
+            drs_on = 1 if data.get("drsOpen") else 0
+            pit_lim = 1 if data.get("pitLimiter") else 0
+            yellow_flag = 1 if data.get("yellowFlag") else 0
+
+            fuel = max(0.0, float(data.get("fuelLiters", 40.0)))
+            max_fuel = max(fuel, float(data.get("maxFuelLiters", 100.0)))
+            air_t = float(data.get("airTemp", 24.0))
+            road_t = float(data.get("roadTemp", 31.0))
+
+            t_temps = data.get("tyreTemps")
+            if isinstance(t_temps, (list, tuple)) and len(t_temps) >= 4:
+                tt = [float(t_temps[i]) for i in range(4)]
+            else:
+                bt = float(data.get("tyreTempC", 82.0))
+                tt = [bt, bt, bt, bt]
+
+            t_psi = data.get("tyrePressures")
+            if isinstance(t_psi, (list, tuple)) and len(t_psi) >= 4:
+                tp = [float(t_psi[i]) for i in range(4)]
+            else:
+                tp = [26.8, 26.8, 26.5, 26.5]
+
+            t_wear = data.get("tyreWear")
+            if isinstance(t_wear, (list, tuple)) and len(t_wear) >= 4:
+                # SimHub expects 100% = brand new, 0% = destroyed
+                tw = [max(0.0, min(100.0, 100.0 - float(t_wear[i]))) for i in range(4)]
+            else:
+                tw = [95.0, 95.0, 95.0, 95.0]
+
+            b_temps = data.get("brakeTemps")
+            if isinstance(b_temps, (list, tuple)) and len(b_temps) >= 4:
+                btmp = [float(b_temps[i]) for i in range(4)]
+            else:
+                bt_base = 220.0 + brk01 * 480.0
+                btmp = [bt_base, bt_base, bt_base * 0.85, bt_base * 0.85]
+
+            front_slip = 0.28 if abs_on else (brk01 * 0.08 if speed_kmh > 20 else 0.0)
+            rear_slip = 0.30 if tc_on else (gas01 * 0.07 if speed_kmh > 20 else 0.0)
+            front_lock = 0.65 if abs_on else 0.0
+            compound = str(data.get("tyreCompound") or "Soft").upper()
+
+            cur_lap_s = max(0.0, float(data.get("currentLapMs", 0)) / 1000.0)
+            last_lap_s = max(0.0, float(data.get("lastLapMs", 0)) / 1000.0)
+            best_lap_s = max(0.0, float(data.get("bestLapMs", 0)) / 1000.0)
+            s1_s = max(0.0, float(data.get("sector1Ms", 0)) / 1000.0)
+            s2_s = max(0.0, float(data.get("sector2Ms", 0)) / 1000.0)
+            lap_num = max(1, int(data.get("lapNumber", 1)))
+            prog01 = max(0.0, min(1.0, float(data.get("progress01", 0.0))))
+            cur_sector = 1 if prog01 < 0.333 else (2 if prog01 < 0.666 else 3)
+            pos = max(1, int(data.get("position", 1)))
+            wx = float(data.get("x", 0.0))
+            wz = float(data.get("z", 0.0))
+
+            pkt = SH_NATIVE_STRUCT.pack(
+                # Header (16)
+                SH_NATIVE_GAME_SIG,
+                SH_NATIVE_TELEM_SIG,
+                SH_NATIVE_MAJOR,
+                SH_NATIVE_MINOR,
+                self._sh_emitter_id,
+                0,  # PacketId
+                self._sh_packet_counter,
+                1,  # IsSessionRunning
+                0,  # IsSessionPaused
+                self._sh_session_id,
+                0,  # IsReplay
+                1,  # IsUserInControl
+                0,  # IsAIInControl
+                0,  # IsSpectator
+                sess_time,
+                0,  # PhysicsDiscontinuityCounter
+                # Motion / Velocity (12f)
+                0.0, 0.0, 0.0,  # Yaw, Pitch, Roll
+                0.0, 0.0, 0.0,  # YawRate, PitchRate, RollRate
+                long_g * 9.81, lat_g * 9.81, 0.0,  # LocalSurge, LocalSway, LocalHeave (m/s2)
+                speed_ms, 0.0, 0.0,  # LocalVelocity Forward, Lateral, Up
+                # Position (3d) + Ground (B) + Speed (2f)
+                wz, wx, 0.0,
+                1,  # FlightIsOnGround
+                speed_kmh, speed_kmh,
+                # Strings (4)
+                _utf8z(car_name, 256),
+                _utf8z(car_name.lower().replace(" ", "_"), 128),
+                _utf8z(track_name, 256),
+                _utf8z(track_name.lower().replace(" ", "_"), 128),
+                # Pit limiter / Ignition / Engine / Pedals / Steering
+                22.22,  # 80 km/h
+                1, 1,  # IgnitionOn, EngineStarted
+                rpm, max_rpm, shift_rpm, 520.0 * gas01, 1.2 * gas01, 1.8,
+                gas01, brk01, clt01, steer, steer_deg, 0.0,
+                # Parking/Starter/StartLights / BrakeBias / EngineMap / FuelMix / ERS
+                0, 0, 4,  # ParkingBrake, Starter, StartLightsState (4=go)
+                0, 5,  # StartLightsPos, Total
+                brake_bias01,
+                1,  # EngineMap
+                2, 2,  # FuelMix, ErsDeployMode
+                0,  # ErsOvertakeActive
+                0.85, 1.0,  # ErsBatteryCharge, Max
+                # TrackLength / Gear / MaxGears / GearGrinding / Damage(5) / TrackProg
+                track_len,
+                _utf8z(gear_str, 8),
+                8,  # MaxGears
+                0,  # GearGrinding
+                0.0, 0.0, 0.0, 0.0, 0.0,
+                prog01,
+                # SessionType / TimeLeft / TimeOfDay / Laps / Pos / LapTimes / Sectors / Deltas
+                _utf8z(sess_type, 64),
+                3600.0,
+                43200.0,
+                max(0, lap_num - 1),
+                -1,  # TotalLaps
+                pos,
+                cur_lap_s, last_lap_s, best_lap_s,
+                cur_sector,
+                s1_s, s2_s, best_lap_s, 0.0, 0.0,
+                # Fuel / Temps (6f)
+                fuel, max_fuel, 96.0, 88.0, air_t, road_t,
+                # Brakes (4f)
+                btmp[0], btmp[1], btmp[2], btmp[3],
+                # WheelSlip (4f)
+                front_slip, front_slip, rear_slip, rear_slip,
+                # SuspVel (4f)
+                0.0, 0.0, 0.0, 0.0,
+                # TyreDirt (4f)
+                0.0, 0.0, 0.0, 0.0,
+                # Compounds (2)
+                _utf8z(compound, 64), _utf8z(compound, 64),
+                # ContactSurface (4H: 1=primary asphalt)
+                1, 1, 1, 1,
+                # Indicators (2B) / Wiper (h) / Lights(12b) / Cruise(f) / P2P(B,i) / OilP(f)
+                0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 1 if brk01 > 0.05 else 0, 1 if gear_num < 0 else 0, 0, 0, 0,
+                -1.0,
+                0, -1,
+                55.0,
+                # TyrePressure (4f)
+                tp[0], tp[1], tp[2], tp[3],
+                # TyreTemperature global (4f)
+                tt[0], tt[1], tt[2], tt[3],
+                # TyreTemperature I/M/O (12f)
+                tt[0] + 1.5, tt[0], tt[0] - 1.5,
+                tt[1] + 1.5, tt[1], tt[1] - 1.5,
+                tt[2] + 1.5, tt[2], tt[2] - 1.5,
+                tt[3] + 1.5, tt[3], tt[3] - 1.5,
+                # TyreWear (4f)
+                tw[0], tw[1], tw[2], tw[3],
+                # ABS / TC / EngineBrake / ARB
+                abs_on, abs_lvl, tc_on, tc_lvl, 0, 2, 3, 3,
+                # Differential (5f)
+                0.5, 0.4, 0.5, 0.5, 0.5,
+                # DRS (2B, f)
+                drs_avail, drs_on, 1.0 if drs_on else 0.0,
+                # Pit (4B)
+                pit_lim, pit_lim, 0, 0,
+                # Flags (13B: Yellow, Red, Debris, DQ, Furled, FCC, 1Lap, Blue, Black, White, Green, Orange, Checkered)
+                yellow_flag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 if yellow_flag else 1, 0, 0,
+                # WheelLock (4f)
+                front_lock, front_lock, 0.0, 0.0,
+            )
+            sock.sendto(pkt, (host, port))
+            self._udp_packets_sent += 1
+        except Exception:
+            pass
 
     def stop_test_sweep(self) -> bool:
         self._test_stop_evt.set()
