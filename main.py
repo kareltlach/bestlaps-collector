@@ -249,6 +249,12 @@ async def ws_handler(websocket: Any) -> None:
                             impact=float(cmd.get("impact", 0.0)),
                             min_force=float(cmd.get("minForce", 0.0)),
                             damping=float(cmd.get("damping", 0.12)),
+                            friction=float(cmd.get("friction", 0.05)),
+                            spring=float(cmd.get("spring", 0.0)),
+                            max_torque_cap=float(cmd.get("maxTorqueCap", 1.0)),
+                            slew_rate=float(cmd.get("slewRate", 0.15)),
+                            kerb_freq_hz=float(cmd.get("kerbFreqHz", 32.0)),
+                            abs_freq_hz=float(cmd.get("absFreqHz", 18.0)),
                             invert=bool(cmd.get("invert", False)),
                         )
                     continue
@@ -258,6 +264,11 @@ async def ws_handler(websocket: Any) -> None:
                         ok = DIRECTINPUT_FFB.trigger_test_pulse(
                             strength=float(cmd.get("strength", 0.55)),
                             invert=bool(cmd.get("invert", False)),
+                            pattern=str(cmd.get("pattern", "sweep")),
+                            duration_sec=float(cmd.get("durationSec", 0.90)),
+                            kerb_freq_hz=float(cmd.get("kerbFreqHz", 32.0)),
+                            abs_freq_hz=float(cmd.get("absFreqHz", 18.0)),
+                            max_torque_cap=float(cmd.get("maxTorqueCap", 1.0)),
                         )
                     st = DIRECTINPUT_FFB.get_status() if DIRECTINPUT_FFB is not None else {"available": False, "deviceName": None}
                     await websocket.send(json.dumps({"type": "sim3d_ffb_status", "tested": ok, **st}))

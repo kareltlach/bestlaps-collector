@@ -98,6 +98,12 @@ if sys.platform == "win32":
     GUID_Damper = _make_guid(
         0x13541C28, 0x8E33, 0x11D0, bytes([0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35])
     )
+    GUID_Friction = _make_guid(
+        0x13541C2A, 0x8E33, 0x11D0, bytes([0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35])
+    )
+    GUID_Spring = _make_guid(
+        0x13541C27, 0x8E33, 0x11D0, bytes([0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35])
+    )
 
     class DIDEVICEINSTANCEW(ctypes.Structure):
         _fields_ = [
@@ -315,6 +321,8 @@ class DirectInputFfbEngine:
         self._device: Optional[ctypes.c_void_p] = None
         self._effect: Optional[ctypes.c_void_p] = None
         self._damper_effect: Optional[ctypes.c_void_p] = None
+        self._friction_effect: Optional[ctypes.c_void_p] = None
+        self._spring_effect: Optional[ctypes.c_void_p] = None
         self._device_name: str = ""
         self._devices_found: List[str] = []
         self._devices_detail: List[Dict[str, Any]] = []
@@ -322,14 +330,24 @@ class DirectInputFfbEngine:
         self._ready: bool = False
         self._last_cmd_time: float = 0.0
         self._target_torque: float = 0.0
+        self._smooth_torque: float = 0.0
+        self._max_torque_cap: float = 1.0
+        self._slew_rate: float = 0.15
         self._damping_level: float = 0.12
+        self._friction_level: float = 0.05
+        self._spring_level: float = 0.0
         self._kerb_level: float = 0.0
+        self._kerb_freq_hz: float = 32.0
         self._abs_level: float = 0.0
+        self._abs_freq_hz: float = 18.0
         self._impact_level: float = 0.0
         self._impact_sign: float = 1.0
         self._test_until: float = 0.0
+        self._test_duration: float = 0.85
+        self._test_pattern: str = "sweep"
         self._test_strength: float = 0.0
         self._test_invert: bool = False
+        self._last_output_torque: float = 0.0
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_scan_time: float = 0.0
@@ -340,12 +358,17 @@ class DirectInputFfbEngine:
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
+            now = time.perf_counter()
             return {
                 "available": self._ready,
                 "deviceName": self._device_name or None,
                 "devicesFound": list(self._devices_found),
                 "devicesDetail": list(self._devices_detail),
                 "hasHardwareDamper": self._damper_effect is not None,
+                "hasHardwareFriction": self._friction_effect is not None,
+                "hasHardwareSpring": self._spring_effect is not None,
+                "activeTestPattern": self._test_pattern if now < self._test_until else None,
+                "outputTorquePct": round(self._last_output_torque * 100.0, 1),
                 "lastError": self._last_error or None,
                 "platform": sys.platform,
             }
@@ -358,6 +381,12 @@ class DirectInputFfbEngine:
         impact: float = 0.0,
         min_force: float = 0.0,
         damping: float = 0.12,
+        friction: float = 0.05,
+        spring: float = 0.0,
+        max_torque_cap: float = 1.0,
+        slew_rate: float = 0.15,
+        kerb_freq_hz: float = 32.0,
+        abs_freq_hz: float = 18.0,
         invert: bool = False,
     ) -> None:
         t = max(-1.0, min(1.0, float(torque)))
@@ -368,29 +397,55 @@ class DirectInputFfbEngine:
             t = -t
         with self._lock:
             self._target_torque = t
+            self._max_torque_cap = max(0.15, min(1.0, float(max_torque_cap)))
+            self._slew_rate = max(0.0, min(0.95, float(slew_rate)))
             self._damping_level = max(0.0, min(1.0, float(damping)))
+            self._friction_level = max(0.0, min(1.0, float(friction)))
+            self._spring_level = max(0.0, min(0.8, float(spring)))
             self._kerb_level = max(0.0, min(1.0, float(kerb)))
+            self._kerb_freq_hz = max(14.0, min(60.0, float(kerb_freq_hz)))
             self._abs_level = max(0.0, min(1.0, float(abs_pulse)))
+            self._abs_freq_hz = max(8.0, min(32.0, float(abs_freq_hz)))
             if impact > self._impact_level:
                 self._impact_level = max(0.0, min(1.0, float(impact)))
                 self._impact_sign = -1.0 if t < 0 else 1.0
             self._last_cmd_time = time.perf_counter()
 
-    def trigger_test_pulse(self, strength: float = 0.65, invert: bool = False) -> bool:
+    def trigger_test_pulse(
+        self,
+        strength: float = 0.65,
+        invert: bool = False,
+        pattern: str = "sweep",
+        duration_sec: float = 0.90,
+        kerb_freq_hz: float = 32.0,
+        abs_freq_hz: float = 18.0,
+        max_torque_cap: float = 1.0,
+    ) -> bool:
+        dur = max(0.30, min(2.50, float(duration_sec)))
+        pat = str(pattern or "sweep").strip().lower()
         with self._lock:
-            self._test_strength = max(0.22, min(0.75, float(strength) * 0.45))
+            cap = max(0.15, min(1.0, float(max_torque_cap)))
+            self._max_torque_cap = cap
+            self._test_strength = max(0.15, min(cap, float(strength) * 0.55))
             self._test_invert = bool(invert)
-            self._test_until = time.perf_counter() + 0.80
+            self._test_pattern = pat
+            self._test_duration = dur
+            self._kerb_freq_hz = max(14.0, min(60.0, float(kerb_freq_hz)))
+            self._abs_freq_hz = max(8.0, min(32.0, float(abs_freq_hz)))
+            self._test_until = time.perf_counter() + dur
             self._last_cmd_time = time.perf_counter()
             return self._ready
 
     def stop_torque(self) -> None:
         with self._lock:
             self._target_torque = 0.0
+            self._smooth_torque = 0.0
             self._kerb_level = 0.0
             self._abs_level = 0.0
             self._impact_level = 0.0
+            self._spring_level = 0.0
             self._test_until = 0.0
+            self._last_output_torque = 0.0
 
     def shutdown(self) -> None:
         self._stop_evt.set()
@@ -680,35 +735,37 @@ class DirectInputFfbEngine:
             start_eff = _vtable_call(self._effect, 7, ctypes.c_long, wintypes.DWORD, wintypes.DWORD)
             start_eff(self._effect, 1, 0)
 
-            # 2) Create Optional Hardware Damper Effect (GUID_Damper) for natural DD steering weight & zero oscillation
-            try:
-                cond = DICONDITION(0, 1200, 1200, 10000, 10000, 0)
-                damp_eff = DIEFFECT()
-                damp_eff.dwSize = ctypes.sizeof(DIEFFECT)
-                damp_eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
-                damp_eff.dwDuration = INFINITE
-                damp_eff.dwSamplePeriod = 0
-                damp_eff.dwGain = 10000
-                damp_eff.dwTriggerButton = DIEB_NOTRIGGER
-                damp_eff.dwTriggerRepeatInterval = 0
-                damp_eff.cAxes = 1
-                damp_eff.rgdwAxes = axes
-                damp_eff.rglDirection = dirs
-                damp_eff.lpEnvelope = None
-                damp_eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
-                damp_eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
-                damp_eff.dwStartDelay = 0
+            # 2) Create Optional Hardware Condition Effects (GUID_Damper, GUID_Friction, GUID_Spring)
+            def _create_condition_effect(guid_ref: GUID, init_coeff: int) -> Optional[ctypes.c_void_p]:
+                try:
+                    cond = DICONDITION(0, init_coeff, init_coeff, 10000, 10000, 0)
+                    c_eff = DIEFFECT()
+                    c_eff.dwSize = ctypes.sizeof(DIEFFECT)
+                    c_eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+                    c_eff.dwDuration = INFINITE
+                    c_eff.dwSamplePeriod = 0
+                    c_eff.dwGain = 10000
+                    c_eff.dwTriggerButton = DIEB_NOTRIGGER
+                    c_eff.dwTriggerRepeatInterval = 0
+                    c_eff.cAxes = 1
+                    c_eff.rgdwAxes = axes
+                    c_eff.rglDirection = dirs
+                    c_eff.lpEnvelope = None
+                    c_eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
+                    c_eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
+                    c_eff.dwStartDelay = 0
+                    ptr = ctypes.c_void_p()
+                    hr_c = create_eff(self._device, ctypes.byref(guid_ref), ctypes.byref(c_eff), ctypes.byref(ptr), None)
+                    if hr_c == DI_OK and ptr.value:
+                        _vtable_call(ptr, 7, ctypes.c_long, wintypes.DWORD, wintypes.DWORD)(ptr, 1, 0)
+                        return ptr
+                except Exception:
+                    pass
+                return None
 
-                damp_ptr = ctypes.c_void_p()
-                hr_d = create_eff(
-                    self._device, ctypes.byref(GUID_Damper), ctypes.byref(damp_eff), ctypes.byref(damp_ptr), None
-                )
-                if hr_d == DI_OK and damp_ptr.value:
-                    self._damper_effect = damp_ptr
-                    start_damp = _vtable_call(self._damper_effect, 7, ctypes.c_long, wintypes.DWORD, wintypes.DWORD)
-                    start_damp(self._damper_effect, 1, 0)
-            except Exception:
-                self._damper_effect = None
+            self._damper_effect = _create_condition_effect(GUID_Damper, 1000)
+            self._friction_effect = _create_condition_effect(GUID_Friction, 350)
+            self._spring_effect = _create_condition_effect(GUID_Spring, 0)
 
             with self._lock:
                 self._device_name = chosen_name
@@ -765,11 +822,11 @@ class DirectInputFfbEngine:
         except Exception:
             return False
 
-    def _apply_damper(self, damping01: float) -> None:
-        if not self._damper_effect:
+    def _apply_condition(self, eff_ptr: Optional[ctypes.c_void_p], level01: float, scale: float = 5500.0) -> None:
+        if not eff_ptr:
             return
         try:
-            coeff = max(0, min(10000, int(damping01 * 5500.0)))
+            coeff = max(0, min(10000, int(level01 * scale)))
             axes = (wintypes.DWORD * 1)(DIJOFS_X)
             dirs = (wintypes.LONG * 1)(1)
             cond = DICONDITION(0, coeff, coeff, 10000, 10000, 0)
@@ -788,8 +845,8 @@ class DirectInputFfbEngine:
             eff.cbTypeSpecificParams = ctypes.sizeof(DICONDITION)
             eff.lpvTypeSpecificParams = ctypes.cast(ctypes.byref(cond), ctypes.c_void_p)
             eff.dwStartDelay = 0
-            set_params = _vtable_call(self._damper_effect, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
-            set_params(self._damper_effect, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_START)
+            set_params = _vtable_call(eff_ptr, 6, ctypes.c_long, ctypes.POINTER(DIEFFECT), wintypes.DWORD)
+            set_params(eff_ptr, ctypes.byref(eff), DIEP_TYPESPECIFICPARAMS | DIEP_START)
         except Exception:
             pass
 
@@ -797,7 +854,7 @@ class DirectInputFfbEngine:
         with self._lock:
             self._ready = False
             self._device_name = ""
-        for ptr_name in ("_damper_effect", "_effect", "_device", "_di8"):
+        for ptr_name in ("_spring_effect", "_friction_effect", "_damper_effect", "_effect", "_device", "_di8"):
             ptr = getattr(self, ptr_name, None)
             if ptr:
                 try:
@@ -821,6 +878,8 @@ class DirectInputFfbEngine:
         self._last_scan_time = time.perf_counter()
         last_sent_mag = 999999
         last_sent_damp = -1.0
+        last_sent_fric = -1.0
+        last_sent_spring = -1.0
 
         while not self._stop_evt.is_set():
             now = time.perf_counter()
@@ -833,27 +892,58 @@ class DirectInputFfbEngine:
 
             with self._lock:
                 damp = self._damping_level
+                fric = self._friction_level
+                spr = self._spring_level
+                cap = self._max_torque_cap
                 if now < self._test_until:
                     rem = self._test_until - now
-                    phase = 1.0 - (rem / 0.80)
-                    # Smooth 1-cycle left -> right -> center test wave
-                    wave = math.sin(phase * math.pi * 2.0)
-                    torque = wave * self._test_strength * (-1.0 if self._test_invert else 1.0)
+                    dur = max(0.1, self._test_duration)
+                    phase = max(0.0, min(1.0, 1.0 - (rem / dur)))
+                    env = math.sin(phase * math.pi)  # smooth fade-in & fade-out envelope
+                    sign = -1.0 if self._test_invert else 1.0
+                    pat = self._test_pattern
+                    if pat == "left":
+                        torque = env * self._test_strength * sign
+                    elif pat == "right":
+                        torque = -env * self._test_strength * sign
+                    elif pat == "kerb":
+                        torque = math.sin(now * 2.0 * math.pi * self._kerb_freq_hz) * self._test_strength * 0.65 * env
+                    elif pat == "abs":
+                        torque = math.sin(now * 2.0 * math.pi * self._abs_freq_hz) * self._test_strength * 0.55 * env
+                    elif pat == "impact":
+                        decay = math.exp(-phase * 5.2)
+                        torque = math.cos(phase * math.pi * 3.0) * decay * self._test_strength * 1.15 * sign
+                    elif pat == "center_spring":
+                        torque = 0.0
+                        spr = min(0.75, max(0.35, self._test_strength))
+                    else:
+                        # Default "sweep": smooth 1-cycle left -> right -> center
+                        torque = math.sin(phase * math.pi * 2.0) * self._test_strength * sign
                 elif now - self._last_cmd_time > 0.42:
                     torque = 0.0
+                    self._smooth_torque = 0.0
                     damp = 0.0
+                    fric = 0.0
+                    spr = 0.0
                     self._kerb_level = 0.0
                     self._abs_level = 0.0
                     self._impact_level = 0.0
                 else:
-                    torque = self._target_torque
+                    # Apply configurable Slew-Rate / smoothing filter to base SAT torque
+                    alpha = 1.0 - (self._slew_rate * 0.88)
+                    self._smooth_torque += (self._target_torque - self._smooth_torque) * max(0.08, min(1.0, alpha))
+                    torque = self._smooth_torque
                     if self._kerb_level > 0.02:
-                        torque += math.sin(now * 2.0 * math.pi * 32.0) * self._kerb_level * 0.22
+                        torque += math.sin(now * 2.0 * math.pi * self._kerb_freq_hz) * self._kerb_level * 0.22
                     if self._abs_level > 0.02:
-                        torque += math.sin(now * 2.0 * math.pi * 18.0) * self._abs_level * 0.16
+                        torque += math.sin(now * 2.0 * math.pi * self._abs_freq_hz) * self._abs_level * 0.16
                     if self._impact_level > 0.02:
                         torque += self._impact_sign * self._impact_level * 0.65
                         self._impact_level = max(0.0, self._impact_level - 0.04)
+
+                # Hard safety torque ceiling (protects wrists on 12-25Nm DD bases)
+                torque = max(-cap, min(cap, torque))
+                self._last_output_torque = torque
 
             mag = max(-10000, min(10000, int(torque * 10000.0)))
             if abs(mag - last_sent_mag) >= 8 or (mag == 0 and last_sent_mag != 0):
@@ -861,13 +951,21 @@ class DirectInputFfbEngine:
                 last_sent_mag = mag
 
             if abs(damp - last_sent_damp) >= 0.03:
-                self._apply_damper(damp)
+                self._apply_condition(self._damper_effect, damp, 5500.0)
                 last_sent_damp = damp
+            if abs(fric - last_sent_fric) >= 0.03:
+                self._apply_condition(self._friction_effect, fric, 4500.0)
+                last_sent_fric = fric
+            if abs(spr - last_sent_spring) >= 0.03:
+                self._apply_condition(self._spring_effect, spr, 6000.0)
+                last_sent_spring = spr
 
             time.sleep(0.004)  # ~240 Hz FFB update loop
 
         self._apply_magnitude(0)
-        self._apply_damper(0.0)
+        self._apply_condition(self._damper_effect, 0.0, 5500.0)
+        self._apply_condition(self._friction_effect, 0.0, 4500.0)
+        self._apply_condition(self._spring_effect, 0.0, 6000.0)
         self._release_com()
         if co_inited:
             try:
