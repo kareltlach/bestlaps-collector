@@ -425,7 +425,7 @@ class Sim3DDashBridge:
                 )
                 sock.sendto(bytes(p7), (host, port))
 
-            # 4) Packet 1 (Session, 753B) + Packet 10 (CarDamage, 953B) every 15 ticks (~4-8 Hz)
+            # 4) Packet 1 (Session, 753B) + Packet 4 (Participants, 1350B) + Packet 5 (CarSetup, 1133B) + Packet 10 (CarDamage, 953B)
             if fid == 1 or (fid % 15 == 0):
                 p1 = bytearray(753)
                 p1[0:29] = self._pack_f1_header(1, st, fid)
@@ -452,6 +452,48 @@ class Sim3DDashBridge:
                     0, 0, 255, 0,
                 )
                 sock.sendto(bytes(p1), (host, port))
+
+                # Packet 4: ParticipantsData (1350 bytes — REQUIRED by SimHub F1 24 to register active player & public telemetry!)
+                p4 = bytearray(1350)
+                p4[0:29] = self._pack_f1_header(4, st, fid)
+                p4[29] = 1  # m_numActiveCars = 1
+                drv_name = str(data.get("driverName") or "BESTLAPS").encode("utf-8")[:47].ljust(48, b"\x00")
+                struct.pack_into(
+                    "<BBBBBBB48sBBHB",
+                    p4,
+                    30,
+                    0,    # m_aiControlled = 0 (human)
+                    0,    # m_driverId
+                    0,    # m_networkId
+                    0,    # m_teamId
+                    0,    # m_myTeam
+                    1,    # m_raceNumber
+                    10,   # m_nationality (Brazil)
+                    drv_name,
+                    1,    # m_yourTelemetry = 1 (PUBLIC!)
+                    1,    # m_showOnlineNames = 1
+                    500,  # m_techLevel
+                    1,    # m_platform = 1 (Steam/PC)
+                )
+                sock.sendto(bytes(p4), (host, port))
+
+                # Packet 5: CarSetupData (1133 bytes — BrakeBias, TyrePressures, FuelLoad for Lovely Dashboard!)
+                p5 = bytearray(1133)
+                p5[0:29] = self._pack_f1_header(5, st, fid)
+                brake_bias = max(50, min(70, int(round(float(data.get("brakeBiasPct", 58.0))))))
+                fuel_l = max(0.0, float(data.get("fuelLiters", 42.5)))
+                struct.pack_into(
+                    "<BBBBffffBBBBBBBBBffffBf",
+                    p5,
+                    29,
+                    25, 25, 65, 55,
+                    -3.0, -1.5, 0.05, 0.20,
+                    20, 10, 8, 6, 30, 35, 100, brake_bias, 60,
+                    p_rl, p_rr, p_fl, p_fr,
+                    0,
+                    fuel_l,
+                )
+                sock.sendto(bytes(p5), (host, port))
 
                 p10 = bytearray(953)
                 p10[0:29] = self._pack_f1_header(10, st, fid)
