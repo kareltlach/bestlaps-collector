@@ -21,13 +21,14 @@ Key DirectInput 8 HID PID details implemented:
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 import math
 import sys
 import threading
 import time
 from ctypes import wintypes
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
     DIRECTINPUT_VERSION = 0x0800
@@ -331,10 +332,11 @@ class DirectInputFfbEngine:
         self._last_cmd_time: float = 0.0
         self._target_torque: float = 0.0
         self._smooth_torque: float = 0.0
+        self._sample_queue: Deque[float] = deque(maxlen=24)
         self._max_torque_cap: float = 1.0
-        self._slew_rate: float = 0.15
-        self._damping_level: float = 0.12
-        self._friction_level: float = 0.05
+        self._slew_rate: float = 0.0
+        self._damping_level: float = 0.08
+        self._friction_level: float = 0.02
         self._spring_level: float = 0.0
         self._kerb_level: float = 0.0
         self._kerb_freq_hz: float = 32.0
@@ -376,27 +378,39 @@ class DirectInputFfbEngine:
     def set_torque(
         self,
         torque: float,
+        samples: Optional[List[float]] = None,
         kerb: float = 0.0,
         abs_pulse: float = 0.0,
         impact: float = 0.0,
         min_force: float = 0.0,
-        damping: float = 0.12,
-        friction: float = 0.05,
+        damping: float = 0.08,
+        friction: float = 0.02,
         spring: float = 0.0,
         max_torque_cap: float = 1.0,
-        slew_rate: float = 0.15,
+        slew_rate: float = 0.0,
         kerb_freq_hz: float = 32.0,
         abs_freq_hz: float = 18.0,
         invert: bool = False,
     ) -> None:
-        t = max(-1.0, min(1.0, float(torque)))
-        if abs(t) > 0.008 and min_force > 0.0:
-            mf = max(0.0, min(0.25, float(min_force)))
-            t = math.copysign(mf + abs(t) * (1.0 - mf), t)
-        if invert:
-            t = -t
+        mf = max(0.0, min(0.25, float(min_force)))
+
+        def _shape(val: float) -> float:
+            v = max(-1.0, min(1.0, float(val)))
+            if abs(v) > 0.008 and mf > 0.0:
+                v = math.copysign(mf + abs(v) * (1.0 - mf), v)
+            return -v if invert else v
+
+        t = _shape(torque)
+        shaped_batch: Optional[List[float]] = None
+        if isinstance(samples, list) and len(samples) > 0:
+            shaped_batch = [_shape(s) for s in samples[:18]]
+
         with self._lock:
             self._target_torque = t
+            if shaped_batch is not None:
+                # Replace stale leftover queue so latency stays < 3 ms while playing every 360 Hz sub-step!
+                self._sample_queue.clear()
+                self._sample_queue.extend(shaped_batch)
             self._max_torque_cap = max(0.15, min(1.0, float(max_torque_cap)))
             self._slew_rate = max(0.0, min(0.95, float(slew_rate)))
             self._damping_level = max(0.0, min(1.0, float(damping)))
@@ -440,6 +454,7 @@ class DirectInputFfbEngine:
         with self._lock:
             self._target_torque = 0.0
             self._smooth_torque = 0.0
+            self._sample_queue.clear()
             self._kerb_level = 0.0
             self._abs_level = 0.0
             self._impact_level = 0.0
@@ -881,22 +896,34 @@ class DirectInputFfbEngine:
         last_sent_fric = -1.0
         last_sent_spring = -1.0
         last_nonzero_ts = 0.0
+        hi_res_timer = False
+        next_tick = time.perf_counter()
+        TICK_360_SEC = 1.0 / 360.0
 
         while not self._stop_evt.is_set():
             now = time.perf_counter()
             if not self._ready:
+                if hi_res_timer:
+                    try:
+                        ctypes.windll.winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+                    hi_res_timer = False
                 if now - self._last_scan_time > 3.0:
                     self._last_scan_time = now
                     self._init_directinput()
                 time.sleep(0.25)
+                next_tick = time.perf_counter()
                 continue
 
+            is_active_ffb = False
             with self._lock:
                 damp = self._damping_level
                 fric = self._friction_level
                 spr = self._spring_level
                 cap = self._max_torque_cap
                 if now < self._test_until:
+                    is_active_ffb = True
                     rem = self._test_until - now
                     dur = max(0.1, self._test_duration)
                     phase = max(0.0, min(1.0, 1.0 - (rem / dur)))
@@ -923,6 +950,7 @@ class DirectInputFfbEngine:
                 elif now - self._last_cmd_time > 0.42:
                     torque = 0.0
                     self._smooth_torque = 0.0
+                    self._sample_queue.clear()
                     damp = 0.0
                     fric = 0.0
                     spr = 0.0
@@ -930,21 +958,40 @@ class DirectInputFfbEngine:
                     self._abs_level = 0.0
                     self._impact_level = 0.0
                 else:
-                    # Apply configurable Slew-Rate / smoothing filter to base SAT torque
-                    alpha = 1.0 - (self._slew_rate * 0.88)
-                    self._smooth_torque += (self._target_torque - self._smooth_torque) * max(0.08, min(1.0, alpha))
+                    is_active_ffb = True
+                    # Consume exact 360 Hz sub-step micro-batch sample (iRacing 360 Hz DD precision!)
+                    raw_target = self._sample_queue.popleft() if self._sample_queue else self._target_torque
+                    if self._slew_rate <= 0.01:
+                        # Pure raw Linear Direct Drive: zero artificial filter lag!
+                        self._smooth_torque = raw_target
+                    else:
+                        alpha = 1.0 - (self._slew_rate * 0.88)
+                        self._smooth_torque += (raw_target - self._smooth_torque) * max(0.08, min(1.0, alpha))
                     torque = self._smooth_torque
                     if self._kerb_level > 0.02:
-                        torque += math.sin(now * 2.0 * math.pi * self._kerb_freq_hz) * self._kerb_level * 0.22
+                        torque += math.sin(now * 2.0 * math.pi * self._kerb_freq_hz) * self._kerb_level * 0.20
                     if self._abs_level > 0.02:
                         torque += math.sin(now * 2.0 * math.pi * self._abs_freq_hz) * self._abs_level * 0.16
                     if self._impact_level > 0.02:
                         torque += self._impact_sign * self._impact_level * 0.65
-                        self._impact_level = max(0.0, self._impact_level - 0.04)
+                        self._impact_level = max(0.0, self._impact_level - 0.028)
 
                 # Hard safety torque ceiling (protects wrists on 12-25Nm DD bases)
                 torque = max(-cap, min(cap, torque))
                 self._last_output_torque = torque
+
+            if is_active_ffb and not hi_res_timer:
+                try:
+                    ctypes.windll.winmm.timeBeginPeriod(1)
+                    hi_res_timer = True
+                except Exception:
+                    pass
+            elif not is_active_ffb and hi_res_timer:
+                try:
+                    ctypes.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+                hi_res_timer = False
 
             mag = max(-10000, min(10000, int(torque * 10000.0)))
             if mag != 0 and (now - last_nonzero_ts > 1.5):
@@ -959,7 +1006,8 @@ class DirectInputFfbEngine:
                         pass
             if mag != 0:
                 last_nonzero_ts = now
-            if abs(mag - last_sent_mag) >= 8 or (mag == 0 and last_sent_mag != 0):
+            # Ultra-fine 0.02% torque step resolution (0.0024 Nm on 12Nm Alpha EVO!)
+            if abs(mag - last_sent_mag) >= 2 or (mag == 0 and last_sent_mag != 0):
                 self._apply_magnitude(mag)
                 last_sent_mag = mag
 
@@ -973,8 +1021,23 @@ class DirectInputFfbEngine:
                 self._apply_condition(self._spring_effect, spr, 6000.0)
                 last_sent_spring = spr
 
-            time.sleep(0.004)  # ~240 Hz FFB update loop
+            if is_active_ffb:
+                # True 360 Hz precision frame-pacing (2.78 ms period)
+                next_tick += TICK_360_SEC
+                sleep_s = next_tick - time.perf_counter()
+                if sleep_s > 0.0005:
+                    time.sleep(sleep_s)
+                elif sleep_s < -0.02:
+                    next_tick = time.perf_counter()
+            else:
+                time.sleep(0.015)
+                next_tick = time.perf_counter()
 
+        if hi_res_timer:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
         self._apply_magnitude(0)
         self._apply_condition(self._damper_effect, 0.0, 5500.0)
         self._apply_condition(self._friction_effect, 0.0, 4500.0)
