@@ -1,3 +1,10 @@
+import os
+import sys
+
+COLLECTOR_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if COLLECTOR_DIR not in sys.path:
+    sys.path.insert(0, COLLECTOR_DIR)
+
 import unittest
 from overlay_window import (
     HTCAPTION,
