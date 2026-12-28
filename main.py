@@ -121,7 +121,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.25.0"
+COLLECTOR_VERSION = "2.26.0"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz ultra-light recording (0% GPU, <0.4% CPU) + 360Hz _ST channels on iRacing
 RUNNING = True
@@ -2648,7 +2648,7 @@ def run_gui() -> None:
     sims_frame.pack(fill="x", pady=(0, 12))
 
     sim_specs = [
-        ("BESTLAPS Evo", "UE 5.9", "#EF4444", "#2B1014", "PC · 120Hz · Carreira", "assets/bestlaps_sim3d.png"),
+        ("BESTLAPS Evo", "UE 5.9", "#EF4444", "#2B1014", "PC · 400Hz · Carreira", "assets/bestlaps_sim3d.png"),
         ("ACC", "STABLE", "#22C55E", "#0E2A1A", "PC", "assets/acc.jpg"),
         ("AC", "BETA", AMBER, "#2B210B", "PC", "assets/ac.jpg"),
         ("LMU", "BETA", AMBER, "#2B210B", "PC", "assets/lmu.jpg"),
@@ -2809,7 +2809,7 @@ def run_gui() -> None:
                 "data from supported racing simulators and stream it locally to your browser at "
                 "https://bestlaps.vercel.app/.\n\n"
                 "2. SUPPORTED SIMULATORS & CAPTURE PROTOCOLS\n"
-                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 120 Hz (All Modes & Career Mode)\n"
+                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 400 Hz Lock-Free HD (All Modes & Career Mode)\n"
                 "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
                 "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
                 "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"
@@ -2842,7 +2842,7 @@ def run_gui() -> None:
                 "de telemetria dos simuladores de corrida suportados e transmiti-los localmente para o seu "
                 "navegador em https://bestlaps.vercel.app/.\n\n"
                 "2. SIMULADORES SUPORTADOS & TAXAS DE CAPTURA\n"
-                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 120 Hz (Modo Carreira, Licenças, Corrida & Online)\n"
+                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 400 Hz Lock-Free HD (Modo Carreira, Licenças, Corrida & Online)\n"
                 "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
                 "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
                 "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"

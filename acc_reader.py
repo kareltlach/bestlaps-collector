@@ -58,6 +58,155 @@ class ACCSnapshot:
     nearest_opponent_distance_m: Optional[float] = None
     native_collision_flag: bool = False
     is_duplicate_frame: bool = False
+    hd_subsamples: Optional[list] = None
+
+
+class _BestLapsHd400Header(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("Magic", ctypes.c_uint32),
+        ("Version", ctypes.c_uint32),
+        ("SampleRateHz", ctypes.c_uint32),
+        ("Capacity", ctypes.c_uint32),
+        ("SampleStrideBytes", ctypes.c_uint32),
+        ("WriteSeq", ctypes.c_uint32),
+        ("LapNumber", ctypes.c_uint32),
+        ("SessionStatus", ctypes.c_uint32),
+        ("TrackLengthM", ctypes.c_float),
+        ("Reserved", ctypes.c_uint32 * 7),
+    ]
+
+
+class _BestLapsHd400Sample(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("Seq", ctypes.c_uint32),
+        ("LapTimeMs", ctypes.c_int32),
+        ("DistM", ctypes.c_float),
+        ("NormPos", ctypes.c_float),
+        ("PosX", ctypes.c_float),
+        ("PosZ", ctypes.c_float),
+        ("SpeedKmh", ctypes.c_float),
+        ("GasPct", ctypes.c_float),
+        ("BrakePct", ctypes.c_float),
+        ("ClutchPct", ctypes.c_float),
+        ("SteerDeg", ctypes.c_float),
+        ("Gear", ctypes.c_int32),
+        ("Rpm", ctypes.c_float),
+        ("LatG", ctypes.c_float),
+        ("LongG", ctypes.c_float),
+        ("VertG", ctypes.c_float),
+        ("YawRateDegS", ctypes.c_float),
+        ("PitchDeg", ctypes.c_float),
+        ("RollDeg", ctypes.c_float),
+        ("SuspTravelMm", ctypes.c_float * 4),
+        ("SuspVelMmS", ctypes.c_float * 4),
+        ("RideHeightMm", ctypes.c_float * 2),
+        ("WheelSlip", ctypes.c_float * 4),
+        ("SuspLoadN", ctypes.c_float * 4),
+        ("TyreTempSurf", ctypes.c_float * 4),
+        ("TyreTempCore", ctypes.c_float * 4),
+        ("BrakeTempC", ctypes.c_float * 4),
+        ("FinalFfbNorm", ctypes.c_float),
+        ("FuelLiters", ctypes.c_float),
+        ("AbsActive", ctypes.c_uint8),
+        ("TcActive", ctypes.c_uint8),
+        ("DrsOpen", ctypes.c_uint8),
+        ("SurfaceType", ctypes.c_uint8),
+    ]
+
+
+class _BestLapsHd400Ring(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("Header", _BestLapsHd400Header),
+        ("Samples", _BestLapsHd400Sample * 256),
+    ]
+
+
+assert ctypes.sizeof(_BestLapsHd400Header) == 64
+assert ctypes.sizeof(_BestLapsHd400Sample) == 208
+assert ctypes.sizeof(_BestLapsHd400Ring) == 53312
+
+
+class _BestLapsEvo400HzRingReader:
+    """Lock-free reader for BESTLAPS Evo's 400 Hz physics substep ring buffer (Local\\bestlaps_evo_hd_400hz)."""
+
+    MAP_NAME = "Local\\bestlaps_evo_hd_400hz"
+    MAGIC = 0x424C3430
+
+    def __init__(self) -> None:
+        self._mem = _Win32SharedMem(self.MAP_NAME, ctypes.sizeof(_BestLapsHd400Ring))
+        self._last_seq: int = 0
+
+    def close(self) -> None:
+        self._mem.close()
+        self._last_seq = 0
+
+    def drain_samples(self) -> list:
+        if not self._mem.view and not self._mem.open():
+            return []
+        try:
+            ring = self._mem.read_struct(_BestLapsHd400Ring)
+            if ring is None or ring.Header.Magic != self.MAGIC:
+                return []
+            if ring.Header.SessionStatus != 2:
+                return []
+            write_seq = int(ring.Header.WriteSeq)
+            if write_seq == 0 or write_seq == self._last_seq:
+                return []
+            cap = int(ring.Header.Capacity) or 256
+            if self._last_seq == 0 or write_seq < self._last_seq or (write_seq - self._last_seq) > (cap - 4):
+                # First connect or wrap-around: take recent batch cleanly
+                start_seq = max(1, write_seq - min(16, cap - 4))
+            else:
+                start_seq = self._last_seq + 1
+
+            out = []
+            mask = cap - 1
+            for seq in range(start_seq, write_seq + 1):
+                s = ring.Samples[seq & mask]
+                if int(s.Seq) != seq:
+                    continue
+                out.append({
+                    "dist": round(float(s.DistM), 3),
+                    "normPos": round(float(s.NormPos), 6),
+                    "timeMs": int(s.LapTimeMs),
+                    "speed": round(float(s.SpeedKmh), 1),
+                    "gas": round(float(s.GasPct), 1),
+                    "brake": round(float(s.BrakePct), 1),
+                    "clutch": round(float(s.ClutchPct), 1),
+                    "steer": round(float(s.SteerDeg), 2),
+                    "gear": int(s.Gear),
+                    "rpm": int(round(float(s.Rpm))),
+                    "latG": round(float(s.LatG), 3),
+                    "longG": round(float(s.LongG), 3),
+                    "vertG": round(float(s.VertG), 3),
+                    "yawRateDegS": round(float(s.YawRateDegS), 2),
+                    "pitch": round(float(s.PitchDeg), 2),
+                    "roll": round(float(s.RollDeg), 2),
+                    "x": round(float(s.PosX), 3),
+                    "z": round(float(s.PosZ), 3),
+                    "suspTravel": [round(float(s.SuspTravelMm[i]), 2) for i in range(4)],
+                    "suspVel": [round(float(s.SuspVelMmS[i]), 1) for i in range(4)],
+                    "rideHeight": [round(float(s.RideHeightMm[0]), 2), round(float(s.RideHeightMm[1]), 2)],
+                    "wheelSlip": [round(float(s.WheelSlip[i]), 3) for i in range(4)],
+                    "wheelLoad": [round(float(s.SuspLoadN[i]), 1) for i in range(4)],
+                    "tyreTempSurf": [round(float(s.TyreTempSurf[i]), 1) for i in range(4)],
+                    "tyreTempCore": [round(float(s.TyreTempCore[i]), 1) for i in range(4)],
+                    "brakeTemp": [round(float(s.BrakeTempC[i]), 1) for i in range(4)],
+                    "finalFF": round(float(s.FinalFfbNorm), 4),
+                    "fuel": round(float(s.FuelLiters), 3),
+                    "abs": int(s.AbsActive),
+                    "tc": int(s.TcActive),
+                    "drs": int(s.DrsOpen),
+                    "surface": int(s.SurfaceType),
+                })
+            self._last_seq = write_seq
+            return out
+        except Exception:
+            self.close()
+            return []
 
 
 class _Win32SharedMem:
@@ -103,6 +252,7 @@ class ACCSharedMemoryReader:
         self._physics = _Win32SharedMem(self.PHYSICS_MAP, ctypes.sizeof(SPageFilePhysics))
         self._graphics = _Win32SharedMem(self.GRAPHICS_MAP, ctypes.sizeof(SPageFileGraphic))
         self._static = _Win32SharedMem(self.STATIC_MAP, ctypes.sizeof(SPageFileStatic))
+        self._evo_hd400 = _BestLapsEvo400HzRingReader()
         self._ac_evo = ACEVOSharedMemoryReader()
         self._rf2 = RFactor2SharedMemoryReader()
         self._lmu = LMUSharedMemoryReader()
@@ -204,6 +354,7 @@ class ACCSharedMemoryReader:
         self._physics.close()
         self._graphics.close()
         self._static.close()
+        self._evo_hd400.close()
         self._connected = False
         self._acr_checked_once = False
         self._is_ac_rally = False
@@ -278,7 +429,14 @@ class ACCSharedMemoryReader:
             ac_ver = (getattr(static, "acVersion", "") or "").split("\x00", 1)[0].strip()
             if ac_ver == "BESTLAPS_EVO":
                 static.smVersion = "BESTLAPS Evo"
-                return ACCSnapshot(physics=physics, graphics=graphics, static=static, is_duplicate_frame=is_dup)
+                hd_sub = self._evo_hd400.drain_samples()
+                return ACCSnapshot(
+                    physics=physics,
+                    graphics=graphics,
+                    static=static,
+                    is_duplicate_frame=is_dup,
+                    hd_subsamples=hd_sub if hd_sub else None,
+                )
 
             # Distinguish Assetto Corsa Rally (acr.exe) ONCE on connect (avoids CreateToolhelp32Snapshot kernel locks while racing!)
             if not self._acr_checked_once:

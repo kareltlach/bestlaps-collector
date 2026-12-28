@@ -766,6 +766,20 @@ class LapRecorder:
             # Strict frame/tick deduplication at millimeter resolution (zero gaps even in tight slow hairpins)
             frame_sig = (int(getattr(p, "packetId", 0)), int(g.iCurrentTime), round(norm_pos, 7), round(coord_x, 4), round(coord_z, 4))
             is_new_frame = frame_sig != self._last_recorded_frame_sig
+            # Native 400 Hz Lock-Free Ring Buffer sub-samples (BESTLAPS Evo UE 5.9):
+            # Drain EVERY real 2.5ms physics substep into HdLapRecorder (.blap.gz) with zero dropped samples!
+            hd_subsamples = getattr(snap, "hd_subsamples", None)
+            if hd_subsamples and not coord_invalid and not (rally_mode and self._rally_done):
+                self._hd_recorder.push_samples_batch(
+                    hd_subsamples,
+                    {
+                        "game": active_game,
+                        "track": _clean_str(s.track),
+                        "car": _clean_str(s.carModel),
+                        "lapNumber": int(g.completedLaps) + 1,
+                    },
+                )
+
             if (
                 is_new_frame
                 and not coord_invalid
@@ -776,15 +790,16 @@ class LapRecorder:
                 self._points.append(live_point)
                 if len(self._points) > 24000:
                     del self._points[:4000]
-                self._hd_recorder.push_sample(
-                    live_point,
-                    {
-                        "game": active_game,
-                        "track": _clean_str(s.track),
-                        "car": _clean_str(s.carModel),
-                        "lapNumber": int(g.completedLaps) + 1,
-                    },
-                )
+                if not hd_subsamples:
+                    self._hd_recorder.push_sample(
+                        live_point,
+                        {
+                            "game": active_game,
+                            "track": _clean_str(s.track),
+                            "car": _clean_str(s.carModel),
+                            "lapNumber": int(g.completedLaps) + 1,
+                        },
+                    )
             self._last_completed_laps = int(g.completedLaps)
             self._last_norm_pos = norm_pos
             self._last_ilast_time = int(g.iLastTime)

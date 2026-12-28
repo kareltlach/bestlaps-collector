@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 class HdLapRecorder:
     def __init__(self, target_hz: int = 100) -> None:
-        self.target_hz = max(20, min(200, int(target_hz)))
+        self.target_hz = max(20, min(500, int(target_hz)))
         self._buffer: List[Dict[str, Any]] = []
         self._last_susp_travel: Optional[List[float]] = None
         self._last_time_ms: Optional[float] = None
@@ -79,22 +79,54 @@ class HdLapRecorder:
             self._last_susp_travel = [float(v) for v in susp]
             self._last_time_ms = float(t_ms)
 
+        if "suspVel" in sample:
+            self._channels.add("susp_vel")
         if "tyreTempIMO" in sample:
             self._channels.add("tyre_imo")
+        if "tyreTempSurf" in sample or "tyreTempCore" in sample:
+            self._channels.add("tyre_3layer")
         if "rideHeight" in sample:
             self._channels.add("ride_height")
         if "pitch" in sample or "roll" in sample:
             self._channels.add("pitch_roll")
         if "wheelSlip" in sample:
             self._channels.add("wheel_slip")
+        if "wheelLoad" in sample:
+            self._channels.add("wheel_load")
+        if "finalFF" in sample:
+            self._channels.add("ffb_torque")
         if "latG" in sample or "longG" in sample:
             self._channels.add("g_forces")
 
         self._buffer.append(sample)
 
-        # Limite de segurança (~4 min a 100Hz = 24k pontos — mantém RAM ultra-baixa)
-        if len(self._buffer) > 24000:
-            del self._buffer[:4000]
+        # Limite de segurança (~5 min a 400Hz = 120k pontos — mantém RAM baixa mesmo em voltas longas em Nordschleife!)
+        if len(self._buffer) > 120000:
+            del self._buffer[:12000]
+
+    def push_samples_batch(self, samples: List[Dict[str, Any]], meta: Dict[str, Any]) -> None:
+        """Registra um lote de sub-amostras nativas 400Hz (ex.: Ring Buffer BESTLAPS Evo) sem bloquear."""
+        if not samples:
+            return
+        lap_num = meta.get("lapNumber")
+        if self._active_lap_num is None:
+            self._active_lap_num = lap_num
+        self._meta = meta
+        self._channels.update((
+            "susp_travel",
+            "susp_vel",
+            "tyre_3layer",
+            "ride_height",
+            "pitch_roll",
+            "wheel_slip",
+            "wheel_load",
+            "ffb_torque",
+            "g_forces",
+            "hd_400hz_native",
+        ))
+        self._buffer.extend(samples)
+        if len(self._buffer) > 120000:
+            del self._buffer[:12000]
 
     def finalize_lap(self, lap_id: str, lap_time_ms: int = 0) -> Optional[Dict[str, Any]]:
         """Compacta a volta atual em .blap.gz, salva backup local e retorna metadados + base64."""
