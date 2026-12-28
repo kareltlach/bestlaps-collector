@@ -571,6 +571,8 @@ async def _broadcast_live_nonblocking(message: dict) -> None:
 # Optimized polling profiles: synced to true simulator tick rates (0% FPS loss, <0.4% CPU, 100% physics fidelity)
 # Note: iRacing 360Hz _ST channels are packaged 6-per-tick inside the 60Hz SessionTick, so 90Hz captures 100% of 360Hz ticks!
 SIM_POLL_HZ_PROFILES: dict[str, int] = {
+    "BESTLAPS Evo": 100,
+    "BESTLAPS Sim 3D": 100,
     "AMS2": 100,
     "AC": 100,
     "ACC": 100,
@@ -2744,6 +2746,7 @@ def run_gui() -> None:
                 "data from supported racing simulators and stream it locally to your browser at "
                 "https://bestlaps.vercel.app/.\n\n"
                 "2. SUPPORTED SIMULATORS & CAPTURE PROTOCOLS\n"
+                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 120 Hz (All Modes & Career Mode)\n"
                 "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
                 "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
                 "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"
@@ -2776,6 +2779,7 @@ def run_gui() -> None:
                 "de telemetria dos simuladores de corrida suportados e transmiti-los localmente para o seu "
                 "navegador em https://bestlaps.vercel.app/.\n\n"
                 "2. SIMULADORES SUPORTADOS & TAXAS DE CAPTURA\n"
+                "• BESTLAPS Evo (UE 5.9) - PC · Shared Memory 120 Hz (Modo Carreira, Licenças, Corrida & Online)\n"
                 "• Assetto Corsa Competizione (ACC) - PC · Shared Memory (200 Hz)\n"
                 "• Assetto Corsa (AC) - PC · Shared Memory (333 Hz)\n"
                 "• Automobilista 2 (AMS2) - PC · Shared Memory (400 Hz)\n"

@@ -65,6 +65,15 @@ AC_SESSION_TYPE_MAP: Dict[int, str] = {
     6: "Drag",
     7: "Hotstint",
     8: "Superpole de Hotlap",
+    9: "Carreira",
+    10: "Carreira - Licença",
+    11: "Carreira - Campeonato",
+    12: "Carreira - Desafio",
+    13: "Endurance",
+    14: "Track Day",
+    15: "Evento Especial",
+    16: "Multiplayer",
+    17: "Ghost Replay",
 }
 
 
@@ -135,8 +144,11 @@ class LapRecorder:
         self._rally_last_snap: Optional[ACCSnapshot] = None
         self._rally_active: bool = False
 
-    def _detect_active_game(self, sm_version: str = "") -> str:
+    def _detect_active_game(self, sm_version: str = "", ac_version: str = "") -> str:
         clean_ver = (sm_version or "").split("\x00", 1)[0].strip()
+        clean_ac  = (ac_version or "").split("\x00", 1)[0].strip()
+        if clean_ac == "BESTLAPS_EVO" or clean_ver == "BESTLAPS Evo":
+            return "BESTLAPS Evo"
         if clean_ver in (
             "GT7", "Forza", "FH4", "FH5", "FH6", "FH5/6",
             "F1", "F1 23", "F1 24", "F1 25", "F1 26",
@@ -144,10 +156,11 @@ class LapRecorder:
             "DiRT Rally", "DiRT Rally 2.0",
             "AC EVO", "AC Rally",
             "EA SPORTS WRC", "BeamNG.drive", "rFactor 2", "KartKraft", "RBR",
+            "BESTLAPS Evo", "BESTLAPS Sim 3D",
         ):
             return clean_ver
 
-        # If we reached here, the snapshot came from Local\acpmf_physics (Assetto Corsa / ACC ONLY).
+        # If we reached here, the snapshot came from Local\acpmf_physics (BESTLAPS Evo / Assetto Corsa / ACC).
         # Never confuse with background services like iRacingService64.exe!
         now = time.time()
         if now - self._last_game_check < 3.0:
@@ -161,7 +174,9 @@ class LapRecorder:
                 text=True,
             )
             low = out.lower()
-            if "assettocorsaevo.exe" in low or "acevo" in low:
+            if "bestlapsevo-win64-shipping.exe" in low or "bestlapsevo.exe" in low:
+                self._cached_game = "BESTLAPS Evo"
+            elif "assettocorsaevo.exe" in low or "acevo" in low:
                 self._cached_game = "AC EVO"
             elif "assettocorsarally.exe" in low or "acrally" in low or "acr-win64-shipping.exe" in low:
                 self._cached_game = "AC Rally"
@@ -491,7 +506,7 @@ class LapRecorder:
         except Exception:
             pass
 
-        active_game = self._detect_active_game(getattr(s, "smVersion", ""))
+        active_game = self._detect_active_game(getattr(s, "smVersion", ""), getattr(s, "acVersion", ""))
         completed_lap: Optional[Dict[str, Any]] = None
 
         if status == 2 and not is_in_pit:
@@ -1133,7 +1148,7 @@ class LapRecorder:
                 sorted_points = sorted_points[:trim_end]
 
         # Closed-loop closure correction for iRacing (eliminates any residual dead-reckoning drift on closed circuits)
-        game_name = self._detect_active_game(getattr(s, "smVersion", ""))
+        game_name = self._detect_active_game(getattr(s, "smVersion", ""), getattr(s, "acVersion", ""))
         if game_name == "iRacing" and len(sorted_points) >= 60:
             x0, z0 = float(sorted_points[0]["x"]), float(sorted_points[0]["z"])
             xn, zn = float(sorted_points[-1]["x"]), float(sorted_points[-1]["z"])
@@ -1234,7 +1249,7 @@ class LapRecorder:
         track_config = _clean_str(getattr(s, "trackConfiguration", "") or "")
         lap_data = {
             "id": str(uuid.uuid4()),
-            "game": self._detect_active_game(getattr(s, "smVersion", "")),
+            "game": self._detect_active_game(getattr(s, "smVersion", ""), getattr(s, "acVersion", "")),
             "sessionType": map_session_type(getattr(g, "session", -1)) or None,
             "inputDevice": input_device,
             "device_type": detected_dev.device_type,
