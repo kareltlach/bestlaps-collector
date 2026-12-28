@@ -121,7 +121,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.26.0"
+COLLECTOR_VERSION = "2.26.1"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz ultra-light recording (0% GPU, <0.4% CPU) + 360Hz _ST channels on iRacing
 RUNNING = True
@@ -238,6 +238,7 @@ async def ws_handler(websocket: Any) -> None:
                     "connected": ACC_CONNECTED,
                     "inTrack": ACC_IN_TRACK,
                     "recording": RECORDING_ENABLED,
+                    "game": ACTIVE_GAME,
                 }
             )
         )
@@ -659,6 +660,11 @@ async def telemetry_loop() -> None:
     last_broadcast_ts = 0.0
     next_tick_ts = time.perf_counter()
     high_res_enabled = False  # Enabled on-demand ONLY when a simulator is connected (zero idle overhead)
+    DISCONNECT_GRACE_SEC = 2.5
+    IN_TRACK_OFF_DEBOUNCE_SEC = 1.2
+    disconnect_grace_start = 0.0
+    in_track_off_since = 0.0
+    last_broadcast_in_track = False
 
     print(f"[BESTLAPS COLLECTOR v{COLLECTOR_VERSION}] Ultra-Light Engine Ready (BELOW_NORMAL priority, 0% GPU)")
     print(f"[BESTLAPS COLLECTOR] WebSocket server running on ws://localhost:{WS_PORT}")
@@ -669,7 +675,13 @@ async def telemetry_loop() -> None:
         if RECORDING_ENABLED != last_recording_sent:
             last_recording_sent = RECORDING_ENABLED
             await broadcast(
-                {"type": "status", "connected": ACC_CONNECTED, "inTrack": ACC_IN_TRACK, "recording": RECORDING_ENABLED}
+                {
+                    "type": "status",
+                    "connected": ACC_CONNECTED,
+                    "inTrack": ACC_IN_TRACK,
+                    "recording": RECORDING_ENABLED,
+                    "game": ACTIVE_GAME,
+                }
             )
         # If Simulador 3D BESTLAPS is actively driving, identify it cleanly as "BESTLAPS Sim 3D",
         # stream its FULL live telemetry to the Platform Live Pit Wall & 60Hz Overlays,
@@ -681,6 +693,9 @@ async def telemetry_loop() -> None:
             ACTIVE_GAME = "BESTLAPS Sim 3D"
             prev_active_game = "BESTLAPS Sim 3D"
             was_connected = True
+            disconnect_grace_start = 0.0
+            in_track_off_since = 0.0
+            last_broadcast_in_track = True
             # Keep Forza & F1 UDP buffers drained so loopback packets can never linger after Sim 3D ends
             for _attr in ("forza", "_forza", "f1", "_f1"):
                 _rdr = getattr(reader, _attr, None)
@@ -721,6 +736,17 @@ async def telemetry_loop() -> None:
             snap = None
 
         if snap is None:
+            # Disconnect Hysteresis Guard: NEVER flicker disconnected on transient frame gaps / loading screens!
+            if was_connected:
+                now_m_grace = time.monotonic()
+                if disconnect_grace_start == 0.0:
+                    disconnect_grace_start = now_m_grace
+                if (now_m_grace - disconnect_grace_start) < DISCONNECT_GRACE_SEC:
+                    await asyncio.sleep(0.10)
+                    next_tick_ts = time.perf_counter()
+                    continue
+            disconnect_grace_start = 0.0
+            in_track_off_since = 0.0
             try:
                 flushed_lap = recorder.flush_pending()
                 if flushed_lap is not None and RECORDING_ENABLED:
@@ -736,6 +762,7 @@ async def telemetry_loop() -> None:
                 print(f"[COLLECTOR] Erro ao salvar etapa pendente: {exc}")
             ACC_CONNECTED = False
             ACC_IN_TRACK = False
+            last_broadcast_in_track = False
             ACTIVE_GAME = ""
             prev_active_game = ""
             if high_res_enabled:
@@ -745,18 +772,19 @@ async def telemetry_loop() -> None:
                 print("[ACC] Disconnected from simulator. Waiting for game...")
                 was_connected = False
                 await broadcast(
-                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED}
+                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED, "game": ""}
                 )
                 gc.collect()  # Release finished lap memory immediately after leaving simulator
             elif status_counter % 60 == 0 and CLIENTS:
                 await broadcast(
-                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED}
+                    {"type": "status", "connected": False, "inTrack": False, "recording": RECORDING_ENABLED, "game": ""}
                 )
             status_counter += 1
             await asyncio.sleep(0.5)
             next_tick_ts = time.perf_counter()
             continue
 
+        disconnect_grace_start = 0.0
         ACC_CONNECTED = True
         if not high_res_enabled:
             high_res_enabled = _enable_win_high_res_timer()
@@ -766,6 +794,27 @@ async def telemetry_loop() -> None:
 
         # Skip heavy per-tick dict/math work when packetId did not advance (cuts active CPU by ~35-45% with zero data loss!)
         if getattr(snap, "is_duplicate_frame", False) and prev_active_game:
+            # Smoothly update inTrack when paused/in-menu without EVER dropping connected state
+            gfx_st = int(getattr(snap.graphics, "status", 0) or 0)
+            gfx_pit = int(getattr(snap.graphics, "isInPit", 0) or 0)
+            if (gfx_st != 2 or gfx_pit) and ACC_IN_TRACK:
+                now_m_dup = time.monotonic()
+                if in_track_off_since == 0.0:
+                    in_track_off_since = now_m_dup
+                elif (now_m_dup - in_track_off_since) >= IN_TRACK_OFF_DEBOUNCE_SEC:
+                    ACC_IN_TRACK = False
+                    if last_broadcast_in_track:
+                        last_broadcast_in_track = False
+                        if CLIENTS:
+                            await broadcast(
+                                {
+                                    "type": "status",
+                                    "connected": True,
+                                    "inTrack": False,
+                                    "recording": RECORDING_ENABLED,
+                                    "game": ACTIVE_GAME,
+                                }
+                            )
             status_counter += 1
             now_after = time.perf_counter()
             next_tick_ts += tick_interval
@@ -785,11 +834,24 @@ async def telemetry_loop() -> None:
             await asyncio.sleep(0.05)
             continue
         live = result["live"]
-        ACC_IN_TRACK = live["status"] == 2 and not live["isInPit"]
+        raw_in_track = live["status"] == 2 and not live["isInPit"]
+        if raw_in_track:
+            in_track_off_since = 0.0
+            ACC_IN_TRACK = True
+        else:
+            if ACC_IN_TRACK:
+                now_m_it = time.monotonic()
+                if in_track_off_since == 0.0:
+                    in_track_off_since = now_m_it
+                elif (now_m_it - in_track_off_since) >= IN_TRACK_OFF_DEBOUNCE_SEC:
+                    ACC_IN_TRACK = False
+            else:
+                in_track_off_since = 0.0
         ACTIVE_GAME = str(live.get("game") or "")
 
         # Real-time automatic game switch detection (e.g. iRacing -> BESTLAPS Evo -> ACC with ZERO user clicks!)
-        if ACTIVE_GAME and ACTIVE_GAME != prev_active_game:
+        game_switched = bool(ACTIVE_GAME and ACTIVE_GAME != prev_active_game)
+        if game_switched:
             if prev_active_game:
                 print(f"[AUTO-SWITCH] Simulator switched in real time: {prev_active_game} -> {ACTIVE_GAME}")
                 try:
@@ -808,6 +870,19 @@ async def telemetry_loop() -> None:
                     except Exception:
                         pass
             prev_active_game = ACTIVE_GAME
+            last_broadcast_in_track = ACC_IN_TRACK
+            if CLIENTS:
+                await broadcast(
+                    {
+                        "type": "status",
+                        "connected": True,
+                        "inTrack": ACC_IN_TRACK,
+                        "recording": RECORDING_ENABLED,
+                        "game": ACTIVE_GAME,
+                    }
+                )
+        elif ACC_IN_TRACK != last_broadcast_in_track and ACTIVE_GAME:
+            last_broadcast_in_track = ACC_IN_TRACK
             if CLIENTS:
                 await broadcast(
                     {

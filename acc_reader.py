@@ -283,19 +283,51 @@ class ACCSharedMemoryReader:
             self._kartkraft,
             self._rbr,
         )
+        # Map each alt-reader instance to its PC executable names so menus/loading screens NEVER flicker disconnect
+        self._alt_reader_exes = {
+            self._ac_evo: ("assettocorsaevo.exe", "acevo.exe"),
+            self._rf2: ("rfactor2.exe", "rfactor2 dedicated.exe"),
+            self._lmu: ("le mans ultimate.exe", "lemansultimate.exe"),
+            self._iracing: ("iracingsim64dx11.exe", "iracingsim64.exe"),
+            self._ams2: ("ams2avx.exe", "ams2.exe"),
+            self._raceroom: ("rrre.exe", "rrre64.exe"),
+            self._gt7: (),  # PlayStation LAN UDP (no local Windows exe)
+            self._forza: (
+                "forza_gaming.desktop.x64_release_final.exe",
+                "forzamotorsport.exe",
+                "forzahorizon5.exe",
+                "forzahorizon6.exe",
+                "forzahorizon4.exe",
+            ),
+            self._f1: ("f1_24.exe", "f1_25.exe", "f1_23.exe", "f1_26.exe"),
+            self._dirt: ("drt.exe", "dirtrally.exe", "dirtrally2.exe", "dirtrally2_0.exe"),
+            self._ea_wrc: ("wrc.exe", "easportswrc.exe"),
+            self._beamng: ("beamng.drive.exe", "beamng.drive.x64.exe", "beamng.drive.x64.ui.exe"),
+            self._kartkraft: ("kartkraft.exe", "kartkraft-win64-shipping.exe"),
+            self._rbr: ("richardburnsrally_sse.exe", "richardburnsrally.exe", "rbr_sse.exe"),
+        }
         self._active_alt_reader = None
+        self._last_alt_snap: Optional[ACCSnapshot] = None
         self._alt_miss_ticks: int = 0
         self._alt_last_seen_ts: float = 0.0
+        self._alt_last_probe_ts: float = 0.0
+        self._alt_last_proc_check_ts: float = 0.0
+        self._alt_proc_alive: bool = False
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
         self._last_fresh_ts: float = 0.0
         self._last_alt_probe_ts: float = 0.0
+        self._last_shm_alive_probe_ts: float = 0.0
+        self._last_evo_udp_drain_ts: float = 0.0
         self._acr_checked_once: bool = False
         self._is_ac_rally: bool = False
 
     @staticmethod
-    def _is_acr_process_running() -> bool:
+    def _any_process_running(exe_names: tuple) -> bool:
+        if not exe_names:
+            return False
+        targets = frozenset(exe_names)
         try:
             TH32CS_SNAPPROCESS = 0x00000002
 
@@ -326,8 +358,7 @@ class ACCSharedMemoryReader:
                 pe.dwSize = ctypes.sizeof(_PE32W)
                 if k32.Process32FirstW(snap, ctypes.byref(pe)):
                     while True:
-                        exe = pe.szExeFile.lower()
-                        if exe in ("acr.exe", "acrally.exe", "assettocorsarally.exe", "acr-win64-shipping.exe", "assettocorsarally-win64-shipping.exe"):
+                        if pe.szExeFile.lower() in targets:
                             return True
                         if not k32.Process32NextW(snap, ctypes.byref(pe)):
                             break
@@ -336,6 +367,72 @@ class ACCSharedMemoryReader:
         except Exception:
             pass
         return False
+
+    @classmethod
+    def _is_acr_process_running(cls) -> bool:
+        return cls._any_process_running(
+            (
+                "acr.exe",
+                "acrally.exe",
+                "assettocorsarally.exe",
+                "acr-win64-shipping.exe",
+                "assettocorsarally-win64-shipping.exe",
+            )
+        )
+
+    @staticmethod
+    def _make_held_snapshot(snap: ACCSnapshot, mark_off: bool = False) -> ACCSnapshot:
+        """Return a stable duplicate/held snapshot so menus, pauses & loading screens NEVER flicker."""
+        gfx = snap.graphics
+        if mark_off:
+            try:
+                gfx = SPageFileGraphic.from_buffer_copy(snap.graphics)
+                gfx.status = 0
+                gfx.isInPit = 0
+            except Exception:
+                pass
+        return ACCSnapshot(
+            physics=snap.physics,
+            graphics=gfx,
+            static=snap.static,
+            native_incident_count=snap.native_incident_count,
+            nearest_opponent_id=snap.nearest_opponent_id,
+            nearest_opponent_distance_m=snap.nearest_opponent_distance_m,
+            native_collision_flag=False,
+            is_duplicate_frame=True,
+            hd_subsamples=None,
+        )
+
+    def _probe_shm_still_owned(self) -> bool:
+        """
+        Atomically release our Local\\acpmf_* handles and immediately attempt to reopen.
+        Because Windows destroys a named kernel Section the instant its last handle closes:
+          - If the game (BESTLAPS Evo / UnrealEditor PIE / ACC / AC / AC Rally) is still running,
+            its own handles keep Local\\acpmf_* alive -> reopen succeeds in <0.05 ms -> stay connected!
+          - If the game actually closed, Local\\acpmf_* disappears immediately -> reopen fails -> clean disconnect!
+        """
+        saved_acr_checked = self._acr_checked_once
+        saved_is_acr = self._is_ac_rally
+        self._physics.close()
+        self._graphics.close()
+        self._static.close()
+        self._connected = False
+        if self._physics.open() and self._graphics.open() and self._static.open():
+            self._connected = True
+            self._acr_checked_once = saved_acr_checked
+            self._is_ac_rally = saved_is_acr
+            return True
+        self.close()
+        return False
+
+    def _drain_evo_loopback_udp(self) -> None:
+        """Keep Forza/F1 UDP sockets drained while BESTLAPS Evo is active so SimPro UDP loopback never hijacks."""
+        for rdr in (self._forza, self._f1):
+            if hasattr(rdr, "clear_buffer"):
+                try:
+                    rdr.clear_buffer()
+                except Exception:
+                    pass
 
     @property
     def is_connected(self) -> bool:
@@ -368,22 +465,72 @@ class ACCSharedMemoryReader:
             if snap is not None:
                 self._alt_miss_ticks = 0
                 self._alt_last_seen_ts = now_m
+                self._last_alt_snap = snap
+                self._alt_proc_alive = True
                 return snap
+
             self._alt_miss_ticks += 1
-            # Wall-clock 1.2s unpin (fixes old 45*0.5s=22.5s stall!) -> instant real-time game switching!
-            if (now_m - self._alt_last_seen_ts) < 1.2 and self._alt_miss_ticks < 6:
-                return None
-            # Simulator disconnected or went silent: unpin immediately so auto-detect switches to the new game!
-            self._active_alt_reader = None
-            self._alt_miss_ticks = 0
+            silent_sec = (now_m - self._alt_last_seen_ts) if self._alt_last_seen_ts > 0.0 else 999.0
+
+            # After 1.5s of silence (e.g. user left one sim in menu and opened another), probe other sims every 0.5s
+            if silent_sec >= 1.5 and (now_m - self._alt_last_probe_ts) >= 0.50:
+                self._alt_last_probe_ts = now_m
+                if self.connect():
+                    # Another Local\acpmf_* sim (BESTLAPS Evo / ACC / AC / AC Rally) opened!
+                    self._active_alt_reader = None
+                    self._last_alt_snap = None
+                    self._alt_miss_ticks = 0
+                    self._alt_proc_alive = False
+                    self._last_packet_id = -1
+                    self._stale_ticks = 0
+                    self._last_fresh_ts = now_m
+                    self._last_shm_alive_probe_ts = now_m
+                else:
+                    for alt in self._alt_readers:
+                        if alt is self._active_alt_reader:
+                            continue
+                        alt_snap = alt.read()
+                        if alt_snap is not None:
+                            self._active_alt_reader = alt
+                            self._last_alt_snap = alt_snap
+                            self._alt_miss_ticks = 0
+                            self._alt_last_seen_ts = now_m
+                            self._alt_proc_alive = True
+                            return alt_snap
+
+            # If we switched to Local\acpmf_* above, fall through directly to the SHM path below
+            if self._active_alt_reader is not None:
+                # Grace hold: NEVER return None on transient ticks / loading screens / menus!
+                if silent_sec < 3.5 and self._last_alt_snap is not None:
+                    return self._make_held_snapshot(self._last_alt_snap, mark_off=(silent_sec >= 1.5))
+
+                exes = self._alt_reader_exes.get(self._active_alt_reader, ())
+                if exes:
+                    # Check at most once every 2.0s whether the PC simulator process is still running (zero cost while driving)
+                    if (now_m - self._alt_last_proc_check_ts) >= 2.0:
+                        self._alt_last_proc_check_ts = now_m
+                        self._alt_proc_alive = self._any_process_running(exes)
+                    if self._alt_proc_alive and self._last_alt_snap is not None:
+                        return self._make_held_snapshot(self._last_alt_snap, mark_off=True)
+                elif silent_sec < 4.5 and self._last_alt_snap is not None:
+                    # Console LAN UDP (GT7) grace window across loading screens
+                    return self._make_held_snapshot(self._last_alt_snap, mark_off=True)
+
+                # Simulator genuinely closed or console stream ended: unpin cleanly
+                self._active_alt_reader = None
+                self._last_alt_snap = None
+                self._alt_miss_ticks = 0
+                self._alt_proc_alive = False
 
         if not self._connected and not self.connect():
             for alt in self._alt_readers:
                 alt_snap = alt.read()
                 if alt_snap is not None:
                     self._active_alt_reader = alt
+                    self._last_alt_snap = alt_snap
                     self._alt_miss_ticks = 0
                     self._alt_last_seen_ts = now_m
+                    self._alt_proc_alive = True
                     return alt_snap
             return None
 
@@ -395,41 +542,66 @@ class ACCSharedMemoryReader:
                 self.close()
                 return None
 
+            # Instant O(1) BESTLAPS Evo detection via acVersion tag (zero kernel process scan!)
+            ac_ver = (getattr(static, "acVersion", "") or "").split("\x00", 1)[0].strip()
+            is_bestlaps_evo = (ac_ver == "BESTLAPS_EVO")
+
             pkt = int(physics.packetId) + int(graphics.packetId)
             is_dup = False
-            if pkt == self._last_packet_id:
+            if self._last_packet_id == -1:
+                self._last_packet_id = pkt
+                self._stale_ticks = 0
+                self._last_fresh_ts = now_m
+                self._last_shm_alive_probe_ts = now_m
+            elif pkt == self._last_packet_id:
                 is_dup = True
                 self._stale_ticks += 1
                 stale_sec = now_m - self._last_fresh_ts if self._last_fresh_ts > 0.0 else 0.0
-                if stale_sec >= 0.50 and (now_m - self._last_alt_probe_ts) >= 0.35:
+
+                # While in menu/garage/pause, probe other real simulators every 0.5s so game switching stays instant
+                if stale_sec >= 0.80 and (now_m - self._last_alt_probe_ts) >= 0.50:
                     self._last_alt_probe_ts = now_m
-                    # Check if another simulator became active -> switch & pin immediately (<1s)!
+                    if is_bestlaps_evo:
+                        self._drain_evo_loopback_udp()
                     for alt in self._alt_readers:
+                        # Never let BESTLAPS Evo's own SimPro Manager Forza/F1 UDP bridge hijack BESTLAPS Evo!
+                        if is_bestlaps_evo and (alt is self._forza or alt is self._f1):
+                            continue
                         alt_snap = alt.read()
                         if alt_snap is not None:
                             self._stale_ticks = 0
                             self._last_packet_id = -1
                             self.close()
                             self._active_alt_reader = alt
+                            self._last_alt_snap = alt_snap
                             self._alt_miss_ticks = 0
                             self._alt_last_seen_ts = now_m
+                            self._alt_proc_alive = True
                             return alt_snap
-                if stale_sec >= 1.80:
-                    # Game closed or frozen (or stale mapping left open by external tool): release handles cleanly
-                    self._stale_ticks = 0
-                    self._last_packet_id = -1
-                    self.close()
-                    return None
+
+                # Atomic kernel-refcount liveness probe every 2.0s once stale >= 2.0s:
+                # - If the game is still open (menu/Garage 3D/pause/loading), stays 100% CONNECTED (ZERO flicker!).
+                # - If the game actually closed, Local\acpmf_* disappears immediately -> clean instant disconnect!
+                if stale_sec >= 2.0 and (now_m - self._last_shm_alive_probe_ts) >= 2.0:
+                    self._last_shm_alive_probe_ts = now_m
+                    if not self._probe_shm_still_owned():
+                        self._stale_ticks = 0
+                        self._last_packet_id = -1
+                        return None
+                if stale_sec >= 2.0:
+                    graphics.status = 0
             else:
                 self._last_packet_id = pkt
                 self._stale_ticks = 0
                 self._last_fresh_ts = now_m
+                self._last_shm_alive_probe_ts = now_m
+                if is_bestlaps_evo and (now_m - self._last_evo_udp_drain_ts) >= 2.0:
+                    self._last_evo_udp_drain_ts = now_m
+                    self._drain_evo_loopback_udp()
 
-            # Instant O(1) BESTLAPS Evo detection via acVersion tag (zero kernel process scan!)
-            ac_ver = (getattr(static, "acVersion", "") or "").split("\x00", 1)[0].strip()
-            if ac_ver == "BESTLAPS_EVO":
+            if is_bestlaps_evo:
                 static.smVersion = "BESTLAPS Evo"
-                hd_sub = self._evo_hd400.drain_samples()
+                hd_sub = self._evo_hd400.drain_samples() if not is_dup else None
                 return ACCSnapshot(
                     physics=physics,
                     graphics=graphics,
@@ -445,7 +617,7 @@ class ACCSharedMemoryReader:
             if self._is_ac_rally:
                 static.smVersion = "AC Rally"
                 # AC Rally leaves graphics.status == 0 (AC_OFF) and isValidLap == 0 even when live on stage!
-                if static.carModel and static.track and graphics.status == 0 and (physics.packetId > 0 or graphics.packetId > 0):
+                if static.carModel and static.track and graphics.status == 0 and (physics.packetId > 0 or graphics.packetId > 0) and not is_dup:
                     graphics.status = 2  # AC_LIVE
                 if graphics.status == 2:
                     graphics.isValidLap = 1

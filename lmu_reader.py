@@ -1123,9 +1123,13 @@ class LMUSharedMemoryReader:
                 self._stale_ticks += 1
                 if self._stale_ticks > 250:
                     self._stale_ticks = 0
-                    self._last_ver = -1
+                    # Atomic kernel-refcount probe: close and immediately reopen.
+                    # If rF2/LMU is still running (paused/menu), reopen succeeds with ZERO flicker;
+                    # if the game actually exited, reopen fails -> clean disconnect.
                     self._close_legacy()
-                    return None
+                    if not self._ensure_legacy_open():
+                        self._last_ver = -1
+                        return None
             else:
                 self._last_ver = ver
                 self._stale_ticks = 0
