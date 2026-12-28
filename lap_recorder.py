@@ -533,6 +533,22 @@ class LapRecorder:
             tyres_out_n = int(getattr(p, "numberOfTyresOut", 0) or 0)
             if tyres_out_n > 0:
                 live_point["tyresOut"] = min(4, tyres_out_n)
+            # v2.25.0 Pro Channels (3-Layer Tire Core vs Surface, Yaw Rate, Marbles, FFB, Track Evolution, Pit & Stewardship)
+            tcore = getattr(p, "tyreCoreTemperature", None)
+            if tcore is not None and len(tcore) >= 4:
+                live_point["tyreTempCore"] = [round(float(tcore[i]), 1) for i in range(4)]
+            tsurf = getattr(p, "tyreTemp", None)
+            if tsurf is not None and len(tsurf) >= 4 and max(float(tsurf[i]) for i in range(4)) > 1.0:
+                live_point["tyreTempSurf"] = [round(float(tsurf[i]), 1) for i in range(4)]
+            tdirty = getattr(p, "tyreDirtyLevel", None)
+            if tdirty is not None and len(tdirty) >= 4:
+                live_point["tyreDirty"] = [round(float(tdirty[i]), 3) for i in range(4)]
+            ang_vel = getattr(p, "localAngularVel", None)
+            if ang_vel is not None and len(ang_vel) >= 3:
+                live_point["yawRateDegS"] = round(math.degrees(float(ang_vel[1])), 2)
+            ffb_val = getattr(p, "finalFF", None)
+            if ffb_val is not None:
+                live_point["finalFF"] = round(float(ffb_val), 3)
         except Exception:
             pass
 
@@ -815,6 +831,13 @@ class LapRecorder:
                 "inputDevice": self._current_realtime_input_device(),
                 "status": status,
                 "isInPit": is_in_pit,
+                "isInPitLane": int(getattr(g, "isInPitLane", 0) or 0) == 1,
+                "surfaceGrip": round(float(getattr(g, "surfaceGrip", 1.0) or 1.0), 3),
+                "trackGripStatus": int(getattr(g, "trackGripStatus", 2) or 0),
+                "rainIntensity": int(getattr(g, "rainIntensity", 0) or 0),
+                "mfdFuelToAdd": round(float(getattr(g, "mfdFuelToAdd", 0.0) or 0.0), 2),
+                "penalty": int(getattr(g, "penalty", 0) or 0),
+                "penaltyTime": round(float(getattr(g, "penaltyTime", 0.0) or 0.0), 2),
                 "track": _clean_str(s.track),
                 "car": _clean_str(s.carModel),
                 "maxRpm": int(getattr(s, "maxRpm", 0) or 0),

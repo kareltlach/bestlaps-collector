@@ -121,7 +121,7 @@ if sys.platform == "win32":
 CLIENTS: Set[Any] = set()
 WS_HOST = "0.0.0.0"
 WS_PORT = 8765
-COLLECTOR_VERSION = "2.24.0"
+COLLECTOR_VERSION = "2.25.0"
 VERSION_CHECK_URL = "https://bestlaps.pro/downloads/collector-version.json"
 POLL_HZ = 100  # 100Hz ultra-light recording (0% GPU, <0.4% CPU) + 360Hz _ST channels on iRacing
 RUNNING = True
