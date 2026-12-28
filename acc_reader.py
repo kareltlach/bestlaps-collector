@@ -5,6 +5,7 @@ created by ACC and NEVER creates/locks Local\\acpmf_* before ACC launches.
 """
 
 import ctypes
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Optional
@@ -56,6 +57,7 @@ class ACCSnapshot:
     nearest_opponent_id: Optional[str] = None
     nearest_opponent_distance_m: Optional[float] = None
     native_collision_flag: bool = False
+    is_duplicate_frame: bool = False
 
 
 class _Win32SharedMem:
@@ -133,9 +135,12 @@ class ACCSharedMemoryReader:
         )
         self._active_alt_reader = None
         self._alt_miss_ticks: int = 0
+        self._alt_last_seen_ts: float = 0.0
         self._connected: bool = False
         self._last_packet_id: int = -1
         self._stale_ticks: int = 0
+        self._last_fresh_ts: float = 0.0
+        self._last_alt_probe_ts: float = 0.0
         self._acr_checked_once: bool = False
         self._is_ac_rally: bool = False
 
@@ -204,16 +209,20 @@ class ACCSharedMemoryReader:
         self._is_ac_rally = False
 
     def read(self) -> Optional[ACCSnapshot]:
+        now_m = time.monotonic()
+
         # Fast path: if a non-ACC simulator is pinned active, ONLY poll that simulator (zero wasted syscalls on 14 other games!)
         if self._active_alt_reader is not None:
             snap = self._active_alt_reader.read()
             if snap is not None:
                 self._alt_miss_ticks = 0
+                self._alt_last_seen_ts = now_m
                 return snap
             self._alt_miss_ticks += 1
-            if self._alt_miss_ticks < 45:
+            # Wall-clock 1.2s unpin (fixes old 45*0.5s=22.5s stall!) -> instant real-time game switching!
+            if (now_m - self._alt_last_seen_ts) < 1.2 and self._alt_miss_ticks < 6:
                 return None
-            # Simulator disconnected or went completely silent: unpin so auto-detect can find another sim
+            # Simulator disconnected or went silent: unpin immediately so auto-detect switches to the new game!
             self._active_alt_reader = None
             self._alt_miss_ticks = 0
 
@@ -223,6 +232,7 @@ class ACCSharedMemoryReader:
                 if alt_snap is not None:
                     self._active_alt_reader = alt
                     self._alt_miss_ticks = 0
+                    self._alt_last_seen_ts = now_m
                     return alt_snap
             return None
 
@@ -235,10 +245,14 @@ class ACCSharedMemoryReader:
                 return None
 
             pkt = int(physics.packetId) + int(graphics.packetId)
+            is_dup = False
             if pkt == self._last_packet_id:
+                is_dup = True
                 self._stale_ticks += 1
-                if self._stale_ticks > 60 and self._stale_ticks % 20 == 0:
-                    # Check if another simulator became active -> switch & pin immediately!
+                stale_sec = now_m - self._last_fresh_ts if self._last_fresh_ts > 0.0 else 0.0
+                if stale_sec >= 0.50 and (now_m - self._last_alt_probe_ts) >= 0.35:
+                    self._last_alt_probe_ts = now_m
+                    # Check if another simulator became active -> switch & pin immediately (<1s)!
                     for alt in self._alt_readers:
                         alt_snap = alt.read()
                         if alt_snap is not None:
@@ -247,9 +261,10 @@ class ACCSharedMemoryReader:
                             self.close()
                             self._active_alt_reader = alt
                             self._alt_miss_ticks = 0
+                            self._alt_last_seen_ts = now_m
                             return alt_snap
-                if self._stale_ticks > 300:
-                    # Game closed or frozen: release handles so other sims can be detected
+                if stale_sec >= 1.80:
+                    # Game closed or frozen (or stale mapping left open by external tool): release handles cleanly
                     self._stale_ticks = 0
                     self._last_packet_id = -1
                     self.close()
@@ -257,6 +272,13 @@ class ACCSharedMemoryReader:
             else:
                 self._last_packet_id = pkt
                 self._stale_ticks = 0
+                self._last_fresh_ts = now_m
+
+            # Instant O(1) BESTLAPS Evo detection via acVersion tag (zero kernel process scan!)
+            ac_ver = (getattr(static, "acVersion", "") or "").split("\x00", 1)[0].strip()
+            if ac_ver == "BESTLAPS_EVO":
+                static.smVersion = "BESTLAPS Evo"
+                return ACCSnapshot(physics=physics, graphics=graphics, static=static, is_duplicate_frame=is_dup)
 
             # Distinguish Assetto Corsa Rally (acr.exe) ONCE on connect (avoids CreateToolhelp32Snapshot kernel locks while racing!)
             if not self._acr_checked_once:
@@ -270,7 +292,7 @@ class ACCSharedMemoryReader:
                 if graphics.status == 2:
                     graphics.isValidLap = 1
 
-            return ACCSnapshot(physics=physics, graphics=graphics, static=static)
+            return ACCSnapshot(physics=physics, graphics=graphics, static=static, is_duplicate_frame=is_dup)
         except Exception:
             self.close()
             return None

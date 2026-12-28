@@ -141,6 +141,7 @@ def _check_rf2_lmu_plugins() -> Dict[str, str]:
 def run_all_sim_autoconfig() -> List[Dict[str, str]]:
     docs = _docs_dir()
     results: List[Dict[str, str]] = [
+        {"sim": "BESTLAPS Evo (UE 5.9)", "status": "ok", "detail": "Shared Memory 120 Hz nativo (Modo Carreira, Licenças, Corrida & Online — 100% Plug & Play, zero conflito com SimHub/SimPro!)."},
         {"sim": "iRacing / AC / AC EVO / AMS2 / RaceRoom", "status": "ok", "detail": "Shared Memory nativo (100% Plug & Play, zero config)."},
         _check_acc_broadcasting(docs),
         _configure_ea_wrc(docs),

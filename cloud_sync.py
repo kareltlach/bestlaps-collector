@@ -22,6 +22,20 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+try:
+    import orjson as _orjson
+except Exception:
+    _orjson = None
+
+
+def _fast_json_bytes(obj: Any) -> bytes:
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj)
+        except Exception:
+            pass
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
 
 def _local_root() -> Path:
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -267,7 +281,7 @@ class DirectCloudSync:
             "device_label": lap_data.get("device_label"),
         }
 
-        body = json.dumps(row, separators=(",", ":")).encode("utf-8")
+        body = _fast_json_bytes(row)
         req = urllib.request.Request(
             f"{url}/rest/v1/laps?on_conflict=id",
             data=body,

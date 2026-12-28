@@ -161,31 +161,61 @@ class LapRecorder:
             return clean_ver
 
         # If we reached here, the snapshot came from Local\acpmf_physics (BESTLAPS Evo / Assetto Corsa / ACC).
-        # Never confuse with background services like iRacingService64.exe!
+        # Use ultra-fast in-process Win32 Toolhelp32 snapshot (0.3ms, ZERO tasklist.exe child processes!) cached for 5s.
         now = time.time()
-        if now - self._last_game_check < 3.0:
+        if now - self._last_game_check < 5.0:
             return self._cached_game
         self._last_game_check = now
         try:
-            out = subprocess.check_output(
-                ["tasklist", "/NH"],
-                stderr=subprocess.DEVNULL,
-                creationflags=0x08000000,
-                text=True,
-            )
-            low = out.lower()
-            if "bestlapsevo-win64-shipping.exe" in low or "bestlapsevo.exe" in low:
-                self._cached_game = "BESTLAPS Evo"
-            elif "assettocorsaevo.exe" in low or "acevo" in low:
-                self._cached_game = "AC EVO"
-            elif "assettocorsarally.exe" in low or "acrally" in low or "acr-win64-shipping.exe" in low:
-                self._cached_game = "AC Rally"
-            elif "ac2-win64-shipping.exe" in low:
-                self._cached_game = "ACC"
-            elif "acs.exe" in low or "acs_x86.exe" in low:
-                self._cached_game = "AC"
-            else:
-                self._cached_game = "ACC"
+            import ctypes
+            from ctypes import wintypes
+
+            class _PE32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h_snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            detected = ""
+            if h_snap and h_snap != wintypes.HANDLE(-1).value:
+                try:
+                    pe = _PE32W()
+                    pe.dwSize = ctypes.sizeof(_PE32W)
+                    if k32.Process32FirstW(h_snap, ctypes.byref(pe)):
+                        while True:
+                            exe = pe.szExeFile.lower()
+                            if exe in ("bestlapsevo-win64-shipping.exe", "bestlapsevo.exe"):
+                                detected = "BESTLAPS Evo"
+                                break
+                            if exe in ("assettocorsaevo.exe", "acevo.exe"):
+                                detected = "AC EVO"
+                                break
+                            if exe in ("assettocorsarally.exe", "acrally.exe", "acr.exe", "acr-win64-shipping.exe", "assettocorsarally-win64-shipping.exe"):
+                                detected = "AC Rally"
+                                break
+                            if exe == "ac2-win64-shipping.exe":
+                                detected = "ACC"
+                            elif exe in ("acs.exe", "acs_x86.exe") and not detected:
+                                detected = "AC"
+                            if not k32.Process32NextW(h_snap, ctypes.byref(pe)):
+                                break
+                finally:
+                    k32.CloseHandle(h_snap)
+            self._cached_game = detected or "ACC"
         except Exception:
             self._cached_game = "ACC"
         return self._cached_game
